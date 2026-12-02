@@ -8,3 +8,5 @@ app/signing
 app/src/main/java
 app/src/main/res
 scripts
+data
+tmp

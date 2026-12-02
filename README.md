@@ -7,7 +7,7 @@
   <p>
     <img src="https://img.shields.io/badge/Docker-Node%2022%20Alpine-2496ED?logo=docker&logoColor=white" alt="Docker Node 22 Alpine" />
     <img src="https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white" alt="FFmpeg" />
-    <img src="https://img.shields.io/badge/Multi--TV-HLS%20Ao%20Vivo-7B42BC" alt="Multi-TV HLS" />
+    <img src="https://img.shields.io/badge/Multi--TV-HLS%20VOD%20%2B%20Seek-7B42BC" alt="Multi-TV HLS VOD" />
     <img src="https://img.shields.io/badge/Motor-v1.4.0-65DDFF" alt="Motor v1.4.0" />
   </p>
   <p>
@@ -22,7 +22,7 @@
 Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuStreamMux em um container Docker traz ganhos imediatos:
 
 - **Zero manutenção nas TVs:** basta colar a URL do manifesto uma vez no Nuvio/Stremio de cada TV — sem precisar instalar APK, conceder permissões de bateria ou manter serviços em segundo plano.
-- **Mais estabilidade em 4K HDR:** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, os segmentos `.ts` e o buffer temporário de áudio `.mka` rodam em `tmpfs` (memória RAM), evitando desgaste do SSD/NVMe e engasgos.
+- **Mais estabilidade em 4K HDR e controle completo (seek):** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, o remux entrega playlist HLS VOD completa (permitindo avançar e voltar o vídeo no player) com limpeza contínua de segmentos antigos em `/tmp/mux`, evitando falta de espaço e engasgos.
 - **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todos os dispositivos da rede.
 - **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
 - **Rede local integrada:** se você já hospeda **AIOStreams**, **Comet** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem com latência mínima na rede local.
@@ -41,7 +41,7 @@ flowchart LR
     subgraph Mux["MeuStreamMux Docker (:7000)"]
         P["Descoberta + FFprobe<br/>(Cache 24h · FPS · Duração · HDR)"]
         R["Pareamento Inteligente<br/>(Δ duração ≤ 8s · Δ FPS ≤ 0.05)"]
-        F["FFmpeg Remux HLS<br/>(-c:v copy · AAC · segmentos 3s em tmpfs)"]
+        F["FFmpeg Remux HLS VOD<br/>(-c:v copy · AAC · segmentos 6s sob demanda)"]
         P --> R --> F
     end
 
@@ -64,11 +64,12 @@ flowchart LR
 2. **Sondagem com cache (`ffprobe`):** analisa duração exata, taxa de quadros (FPS), resolução, perfil de cor (HDR10/SDR) e idioma das trilhas de áudio, salvando os metadados em `probe-cache.json` por 24 horas.
 3. **Plano B com IPTV M3U (VOD):** se os addons não retornarem áudio PT-BR compatível e uma lista M3U estiver configurada, o motor consulta o título no Cinemeta e verifica faixas em português na lista VOD.
 4. **Pareamento inteligente:** cruza faixas de vídeo 4K/1080p com faixas PT-BR exigindo diferença de duração de até `8s` (priorizando `≤ 1s`) e compatibilidade de FPS (`≤ 0.05` de diferença) para evitar dessincronia progressiva.
-5. **Remux ao vivo para HLS:**
-   - Se o vídeo e o áudio vêm de fontes diferentes, um processo `ffmpeg` dedicado extrai apenas a faixa de áudio escolhida para um arquivo `.mka` temporário e o entrega via `pipe:0` ao `ffmpeg` principal.
+5. **Remux sob demanda em HLS VOD:**
+   - O `/hls/<token>/index.m3u8` entrega uma playlist `VOD` completa (`#EXT-X-ENDLIST`) calculada pela duração real, habilitando o controle de avançar/voltar (seek) nos players.
+   - Se o vídeo e o áudio vêm de fontes diferentes, um processo `ffmpeg` dedicado extrai apenas a faixa de áudio escolhida a partir do ponto atual para um arquivo `.mka` temporário e o entrega via `pipe:0` ao `ffmpeg` principal.
    - O vídeo é copiado integralmente sem reencodificação (`-c:v copy`), preservando **4K HDR10/Dolby Vision** com uso mínimo de CPU.
    - A faixa de áudio é copiada diretamente (`-c:a copy`) quando já está em AAC-LC estéreo (44.1/48 kHz) sem offset configurado; caso contrário, aplica `atrim`/`adelay` e converte para AAC 192 kbps estéreo.
-   - Os segmentos MPEG-TS de `3s` são gravados em `/tmp/mux` (`tmpfs`) com retomada automática em quedas de rede e quarentena de `12h` para fontes quebradas.
+   - Os segmentos MPEG-TS de `6s` são gravados em `/tmp/mux` com pausa automática quando o adiantamento passa de `12` segmentos, limpeza contínua mantendo até `40` segmentos ao redor da posição atual e retomada automática em quedas de rede ou quarentena de `12h` para fontes quebradas.
 
 ---
 
@@ -114,7 +115,7 @@ docker run -d \
   -e STREAMMUX_ALLOW_LAN=1 \
   -e STREAMMUX_MAX_JOBS=4 \
   -v "$(pwd)/data:/data" \
-  --mount type=tmpfs,destination=/tmp/mux,tmpfs-size=2147483648 \
+  -v "$(pwd)/tmp:/tmp/mux" \
   ghcr.io/raphaelfuchter/meustreammux-docker:latest
 ```
 
@@ -164,7 +165,7 @@ mux.seudominio.com {
 |---|---|---|
 | `PORT` | `7000` | Porta HTTP do servidor e dos manifestos/streams HLS. |
 | `DATA_DIR` | `/data` | Diretório persistente para `config.local.json` e `probe-cache.json`. |
-| `TMPDIR` | `/tmp/mux` | Diretório temporário para `.mka` e segmentos HLS `.ts` (recomendado `tmpfs`). |
+| `TMPDIR` | `/tmp/mux` | Diretório temporário para `.mka` e segmentos HLS `.ts` (mapeado em `./tmp`). |
 | `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.1.50`, etc.). Obrigatório em Docker bridge. |
 | `STREAMMUX_ORIGIN` | `http://<IP>:7000` | Origem pública usada nas URLs caso acesse via HTTPS / proxy reverso. |
 | `STREAMMUX_ALLOW_LAN` | `1` (no Docker) | Libera acesso ao painel `/configure` e `/api/status` para a rede local privada (RFC1918). |
@@ -181,7 +182,7 @@ mux.seudominio.com {
 |---|---|---|
 | `/configure` | `GET` | Painel web de configuração de fontes, qualidade, ajuste fino de áudio e diagnóstico. |
 | `/a/<token>/manifest.json` | `GET` | Manifesto Stremio/Nuvio protegido por token aleatório gerado no servidor. |
-| `/hls/<token>/index.m3u8` | `GET` / `HEAD` | Playlist HLS gerada sob demanda com remux ao vivo. |
+| `/hls/<token>/index.m3u8` | `GET` / `HEAD` | Playlist HLS VOD gerada sob demanda com suporte a avançar/voltar (seek). |
 | `/play-latest.m3u8` | `GET` | Redireciona para o último stream HLS ativo (útil para abrir no VLC). |
 | `/api/status` | `GET` | Métricas em tempo real (jobs ativos, sondagens, sessões, buscas e uso de RAM). |
 | `/healthz` | `GET` | Healthcheck leve para Docker (`200` quando servidor e FFmpeg/FFprobe estão prontos). |
@@ -191,7 +192,7 @@ mux.seudominio.com {
 ## Armazenamento e desempenho
 
 - O volume `/data` guarda apenas `config.local.json` e `probe-cache.json` (alguns KB/MB).
-- O diretório `/tmp/mux` recebe os buffers temporários de áudio (`.mka`, limitados a 512 MB por faixa) e os segmentos HLS (`.ts`). O `docker-compose.yml` monta `/tmp/mux` como `tmpfs` de `2048m` (2 GB), suficiente para múltiplas TVs em 4K simultâneas sem desgaste de disco. Caso seu servidor tenha pouca RAM, reduza o `size` do `tmpfs` ou remova a diretiva `tmpfs` para gravar em disco.
+- O diretório `/tmp/mux` recebe os buffers temporários de áudio (`.mka`, limitados a 512 MB por faixa) e os segmentos HLS (`.ts`). O `docker-compose.yml` mapeia `./tmp:/tmp/mux` sem limite rígido de RAM, enquanto o motor mantém apenas ~40 segmentos ativos ao redor do ponto assistido e pausa o adiantamento automaticamente quando passa de 12 segmentos à frente.
 
 ---
 

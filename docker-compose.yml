@@ -18,5 +18,4 @@ services:
       TZ: "${TZ:-America/Sao_Paulo}"
     volumes:
       - ./data:/data
-    tmpfs:
-      - /tmp/mux:size=2048m
+      - ./tmp:/tmp/mux

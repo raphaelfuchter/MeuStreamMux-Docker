@@ -2,7 +2,7 @@ import http from 'node:http';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { execFile, spawn as nativeSpawn } from 'node:child_process';
 import { inspect, promisify } from 'node:util';
-import { readFile, writeFile, rename, mkdtemp, open, readdir, rm, stat } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdtemp, mkdir, open, readdir, rm, stat } from 'node:fs/promises';
 import { createReadStream, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir, networkInterfaces } from 'node:os';
@@ -34,6 +34,11 @@ function exec(file, args, options) {
   rememberChild(result.child);
   return result;
 }
+function killChild(child) {
+  if (!child) return;
+  try { child.kill('SIGCONT'); } catch {}
+  try { child.kill('SIGTERM'); } catch {}
+}
 process.once('SIGTERM', () => {
   shuttingDown = true;
   const children = [...pendingChildren];
@@ -43,7 +48,7 @@ process.once('SIGTERM', () => {
   }, 2500);
   Promise.all(children.map(child => new Promise(done => {
     child.once('close', done);
-    child.kill();
+    killChild(child);
   }))).then(() => {
     clearTimeout(fallback);
     process.exit(0);
@@ -1059,53 +1064,74 @@ function mediaInput(source, offset) {
     '-ss', offset.toFixed(3), '-i', source.url];
 }
 
-async function prepareAudio(job, audio) {
+const vodSegmentSeconds = 6;
+const vodTargetDuration = 12;
+const vodLookaheadSegments = 12;
+const vodResumeThreshold = 8;
+const vodRetainWindow = 40;
+
+async function prepareAudio(job, audio, startOffset = 0, workerSignal) {
   const key = createHash('sha256').update(JSON.stringify([
-    audio.source.url, audio.source.headers, audio.track.index
+    audio.source.url, audio.source.headers, audio.track.index, startOffset
   ])).digest('hex').slice(0, 24);
   const cached = job.localAudio.get(key);
-  if (cached) {
+  if (cached && !cached.error && !cached.aborted) {
     await cached.ready;
     return cached;
   }
 
+  for (const [oldKey, oldCapture] of job.localAudio) {
+    if (oldKey === key) continue;
+    oldCapture.aborted = true;
+    killChild(oldCapture.child);
+    job.localAudio.delete(oldKey);
+    rm(oldCapture.path, { force: true }).catch(() => {});
+  }
+
   const path = join(job.directory, 'audio-' + key + '.mka');
-  const source = await resolveMedia(audio.source, job.controller.signal);
+  const signal = workerSignal ? AbortSignal.any([job.controller.signal, workerSignal]) : job.controller.signal;
+  const source = await resolveMedia(audio.source, signal);
   const maxBytes = 512 * 1024 * 1024;
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin', '-y',
-    ...mediaInput(source, 0), '-map', '0:' + audio.track.index, '-c:a', 'copy',
+    ...mediaInput(source, startOffset), '-map', '0:' + audio.track.index, '-c:a', 'copy',
     '-live', '1', '-cluster_time_limit', '0', '-flush_packets', '1',
     '-fs', String(maxBytes), '-progress', 'pipe:1', '-f', 'matroska', path],
-  { signal: job.controller.signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  { signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   createInterface({ input: child.stderr }).on('line', line => mediaLog('ffmpeg áudio', line));
-  const capture = { path, ended: false, error: null };
-  console.log('[play] extração de áudio iniciada');
+  const capture = { path, child, startOffset, ended: false, aborted: false, error: null };
+  console.log('[play] extração de áudio iniciada em %s s', startOffset.toFixed(1));
   job.localAudio.set(key, capture);
   capture.ready = new Promise((resolve, reject) => {
     const initialBufferTimeout = setTimeout(() => {
-      capture.error = new Error('Sem buffer inicial de áudio em 100 s');
-      child.kill();
-    }, 100000);
+      capture.error = new Error('Sem buffer inicial de áudio em 45 s');
+      killChild(child);
+    }, 45000);
     const progress = createInterface({ input: child.stdout });
     progress.on('line', line => {
       const match = /^out_time_(?:us|ms)=(\d+)$/.exec(line);
-      if (match && Number(match[1]) >= 15000000) {
+      if (match && Number(match[1]) >= 5000000) {
         clearTimeout(initialBufferTimeout);
         resolve();
       }
     });
     capture.done = new Promise(done => {
       child.once('error', error => { capture.error = error; mediaLog('ffmpeg áudio', error.code || error.name); });
-      child.once('close', async (code, signal) => {
+      child.once('close', async (code, sig) => {
         clearTimeout(initialBufferTimeout);
         try {
           const size = (await stat(path)).size;
+          if (signal.aborted || capture.aborted) {
+            capture.error ||= new Error('Extração de áudio cancelada');
+            reject(capture.error);
+            job.localAudio.delete(key);
+            return;
+          }
           if (code !== 0 || size === 0 || size >= maxBytes) throw new Error('Extração de áudio incompleta');
           resolve(); // Clips shorter than the initial buffer can play once complete.
         } catch (error) {
           capture.error ||= error;
-          if (!job.controller.signal.aborted) {
-            console.warn('[play] áudio %s/%s incompleto (saída %s, sinal %s)', job.type, job.id, code, signal);
+          if (!signal.aborted && !capture.aborted && startOffset === 0) {
+            console.warn('[play] áudio %s/%s incompleto (saída %s, sinal %s)', job.type, job.id, code, sig);
             quarantine(audio.source.url, 'extração de áudio');
           }
           reject(capture.error);
@@ -1144,10 +1170,10 @@ async function* readGrowingAudio(capture, signal) {
   }
 }
 
-function muxAudioOptions(track, localAudio, offset, adjustment) {
+function muxAudioOptions(track, localAudio, relativeOffset, adjustment) {
   const filters = [];
-  const trim = localAudio ? Math.max(0, offset - adjustment) : Math.max(0, -adjustment);
-  const delay = localAudio ? Math.max(0, adjustment - offset) : Math.max(0, adjustment);
+  const trim = localAudio ? Math.max(0, relativeOffset - adjustment) : Math.max(0, -adjustment);
+  const delay = localAudio ? Math.max(0, adjustment - relativeOffset) : Math.max(0, adjustment);
   if (trim > 0) filters.push('atrim=start=' + trim.toFixed(3), 'asetpts=PTS-STARTPTS');
   if (delay > 0) {
     const milliseconds = Math.round(delay * 1000);
@@ -1160,50 +1186,100 @@ function muxAudioOptions(track, localAudio, offset, adjustment) {
     '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'];
 }
 
-async function mux(job, combination, generation) {
-  const { video, audio, duration } = combination;
-  const offset = job.seconds;
-  const initial = !job.ready;
+function wakeJobWaiters(job) {
+  for (const wake of job.waiters) wake();
+}
+
+function hasWaiterBeyond(job, seg) {
+  for (const wake of job.waiters) {
+    if ((wake.seg ?? 0) >= seg) return true;
+  }
+  return false;
+}
+
+function pauseWorker(worker) {
+  if (!worker || worker.paused || worker.ended) return;
+  worker.paused = true;
+  try { worker.child?.kill('SIGSTOP'); } catch {}
+  try { worker.audioCapture?.child?.kill('SIGSTOP'); } catch {}
+}
+
+function resumeWorker(worker) {
+  if (!worker || !worker.paused || worker.ended) return;
+  worker.paused = false;
+  worker.lastResumedAt = Date.now();
+  try { worker.audioCapture?.child?.kill('SIGCONT'); } catch {}
+  try { worker.child?.kill('SIGCONT'); } catch {}
+}
+
+function pruneReadyFiles(job) {
+  if (job.readyFiles.size <= vodRetainWindow) return;
+  const center = job.lastRequestedSeg || 0;
+  const minKeep = center - 20;
+  const maxKeep = center + 20;
+  const victims = [...job.readyFiles.entries()]
+    .filter(([idx]) => idx < minKeep || idx > maxKeep)
+    .sort((a, b) => Math.abs(b[0] - center) - Math.abs(a[0] - center));
+  for (const [idx, info] of victims) {
+    if (job.readyFiles.size <= vodRetainWindow) break;
+    job.readyFiles.delete(idx);
+    rm(info.path, { force: true }).catch(() => {});
+  }
+}
+
+async function muxChunked(job, worker, combination, startSeg, attemptId) {
+  const { video, audio } = combination;
+  const offset = Math.min(startSeg * vodSegmentSeconds, Math.max(0, combination.duration - 1.5));
   const sameInput = video.source === audio.source;
   let inputs;
   let localAudio;
   try {
     if (!sameInput) {
       try {
-        localAudio = await prepareAudio(job, audio);
+        localAudio = await prepareAudio(job, audio, offset, worker.controller.signal);
+        worker.audioCapture = localAudio;
       } catch (error) {
-        if (!job.controller.signal.aborted && !isQuarantined(audio.source.url)) {
+        if (!worker.controller.signal.aborted && !job.controller.signal.aborted &&
+            offset === 0 && !isQuarantined(audio.source.url)) {
           quarantine(audio.source.url, 'extração de áudio');
         }
         throw error;
       }
     }
-    const remoteVideo = await resolveMedia(video.source, job.controller.signal);
+    const remoteVideo = await resolveMedia(video.source, worker.controller.signal);
     inputs = mediaInput(remoteVideo, offset);
     if (localAudio) {
       inputs.push('-protocol_whitelist', 'pipe', '-f', 'matroska', '-i', 'pipe:0');
     }
   } catch (error) {
-    console.warn('[play] fonte %d indisponível: %s', generation + 1, failureReason(error));
-    return false;
+    console.warn('[play] fonte %d indisponível: %s', attemptId + 1, failureReason(error));
+    return { ok: false, produced: 0 };
   }
-  if (job.cancelled) return false;
-  const prefix = 'part-' + (job.generationBase + generation) + '-';
-  const list = join(job.directory, 'run-' + generation + '.m3u8');
-  console.log('[play] mux %s/%s tentativa %d: %s, início em %s s', job.type, job.id, generation + 1,
-    sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2));
+  if (job.cancelled || worker.controller.signal.aborted) return { ok: false, produced: 0 };
+  const runDir = join(job.directory, 'run-' + worker.id + '-' + attemptId);
+  await mkdir(runDir, { recursive: true });
+  worker.runDirs.add(runDir);
+  const list = join(runDir, 'run.m3u8');
+  const relativeAudioOffset = localAudio ? Math.max(0, offset - localAudio.startOffset) : 0;
+  const tsArgs = offset > 0
+    ? ['-output_ts_offset', offset.toFixed(3)]
+    : ['-avoid_negative_ts', 'make_zero'];
+  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d)',
+    job.type, job.id, worker.id, attemptId + 1,
+    sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2), startSeg);
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin',
     ...inputs,
     '-map', '0:' + video.track.index, '-map', sameInput ? '0:' + audio.track.index : '1:a:0',
-    '-c:v', 'copy', ...muxAudioOptions(audio.track, !!localAudio, offset, job.audioOffsetSeconds),
-    '-avoid_negative_ts', 'make_zero', '-max_muxing_queue_size', '1024', '-shortest', '-f', 'hls', '-hls_time', '3',
-    '-hls_list_size', '0', '-hls_segment_type', 'mpegts', '-hls_playlist_type', 'event', '-hls_flags', 'temp_file',
-    '-hls_segment_filename', join(job.directory, prefix + '%06d.ts'), list],
+    '-c:v', 'copy', ...muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, job.audioOffsetSeconds),
+    ...tsArgs, '-max_muxing_queue_size', '1024', '-shortest', '-f', 'hls',
+    '-hls_time', String(vodSegmentSeconds), '-start_number', String(startSeg),
+    '-hls_list_size', '0', '-hls_segment_type', 'mpegts', '-hls_flags', 'temp_file',
+    '-hls_segment_filename', join(runDir, 'seg-%06d.ts'), list],
   { windowsHide: true, stdio: [localAudio ? 'pipe' : 'ignore', 'ignore', 'pipe'] });
   const audioPipe = new AbortController();
   const feedingAudio = localAudio ? pipeline(Readable.from(readGrowingAudio(localAudio, audioPipe.signal)),
     child.stdin, { signal: audioPipe.signal }).catch(() => {
-      if (!audioPipe.signal.aborted && localAudio.error) child.kill();
+      if (!audioPipe.signal.aborted && localAudio.error) killChild(child);
     }) : Promise.resolve();
   let failureStatus;
   let stderrTail = '';
@@ -1213,27 +1289,29 @@ async function mux(job, combination, generation) {
     failureStatus ||= /(?:HTTP error|Server returned)\s+(403|404|410)\b/i.exec(stderrTail)?.[1];
   });
   createInterface({ input: child.stderr }).on('line', line => mediaLog('ffmpeg HLS', line));
-  job.child = child;
+  worker.child = child;
+  worker.paused = false;
   let exitCode;
   const finished = new Promise(resolve => {
     child.once('error', error => { mediaLog('ffmpeg HLS', error.code || error.name); exitCode = -1; resolve(); });
-    child.once('close', (code, signal) => {
-      console.log('[ffmpeg HLS] tentativa %d terminou (código %s, sinal %s)', generation + 1, code, signal || '-');
+    child.once('close', (code, sig) => {
+      console.log('[ffmpeg HLS] worker=%d tentativa=%d terminou (código %s, sinal %s)',
+        worker.id, attemptId + 1, code, sig || '-');
       exitCode = code;
       resolve();
     });
   });
   let imported = 0;
-  const pending = [];
+  let produced = 0;
   let lastProgress = Date.now();
+  let pausedSince = 0;
   const startedAt = lastProgress;
-  let published = 0;
+  const is4K = videoTier(video) === 2160;
+  const startupLimit = is4K ? 14000 : 22000;
   let startupTimedOut = false;
   let stalled = false;
-  const is4K = videoTier(video) === 2160;
-  const startupLimit = is4K ? 10000 : 20000;
-  let twoSegmentsAt;
   let playlistStamp;
+
   async function importSegments() {
     const info = await stat(list).catch(() => null);
     if (!info) return;
@@ -1241,80 +1319,83 @@ async function mux(job, combination, generation) {
     if (stamp === playlistStamp) return;
     const playlist = await readFile(list, 'utf8').catch(() => '');
     if (!playlist) return;
-    const entries = [...playlist.matchAll(/#EXTINF:([\d.]+),[^\r\n]*\r?\n(part-\d+-\d+\.ts)/g)];
-    for (const [, seconds, file] of entries.slice(imported)) {
+    const entries = [...playlist.matchAll(/#EXTINF:([\d.]+),[^\r\n]*\r?\n(seg-(\d+)\.ts)/g)];
+    for (const [, seconds, file, numStr] of entries.slice(imported)) {
       const duration = Number(seconds);
       if (duration <= 0) { imported++; continue; }
-      const details = await stat(join(job.directory, file)).catch(() => null);
+      const segPath = join(runDir, file);
+      const details = await stat(segPath).catch(() => null);
       if (!details?.isFile() || details.size === 0) break;
+      const segIdx = Number(numStr);
       imported++;
+      produced++;
       lastProgress = Date.now();
-      pending.push({ seconds, duration, file });
+      job.readyFiles.set(segIdx, { path: segPath, size: details.size });
+      worker.endSeg = Math.max(worker.endSeg, segIdx);
+      worker.nextExpectedSeg = worker.endSeg + 1;
+      pruneReadyFiles(job);
+      wakeJobWaiters(job);
     }
     if (imported >= entries.length) playlistStamp = stamp;
   }
 
-  function publishSegments(final = false) {
-    if (!job.ready) {
-      if (pending.length < 2) return;
-      const now = Date.now();
-      twoSegmentsAt ??= now;
-      // Give 4K one extra segment when it can arrive without delaying startup much.
-      if (is4K && !final && pending.length < 3 &&
-          now < Math.min(twoSegmentsAt + 1200, startedAt + startupLimit - 350)) return;
-    }
-    if (pending.length && offset > 0 && !published) job.segments.push('#EXT-X-DISCONTINUITY');
-    for (const { seconds, duration, file } of pending.splice(0)) {
-      job.segments.push('#EXTINF:' + seconds + ',\n' + file);
-      job.files.add(file);
-      job.seconds += duration;
-      job.target = Math.max(job.target, Math.ceil(duration));
-      published++;
-    }
-    if (job.files.size >= 2) job.ready = true;
-  }
   try {
-    while (exitCode === undefined && !job.cancelled && Date.now() - job.touched < sessionIdle) {
+    while (exitCode === undefined && !worker.controller.signal.aborted &&
+        !job.cancelled && Date.now() - job.touched < sessionIdle) {
       await importSegments();
-      publishSegments();
-      const remaining = startupLimit - (Date.now() - startedAt);
-      if (!job.ready && remaining <= 0) { startupTimedOut = true; break; }
-      if (failureStatus) break;
-      stalled = Date.now() - lastProgress > (imported ? 45000 : 16000);
-      if (stalled) break;
-      await Promise.race([finished, pause(job.ready ? 350 : Math.min(350, remaining))]);
+      if (worker.paused) {
+        if (!pausedSince) pausedSince = Date.now();
+        const playerNearFrontier = job.lastRequestedSeg + vodResumeThreshold >= worker.endSeg;
+        const waiterNeedsMore = hasWaiterBeyond(job, worker.endSeg + 1);
+        if (playerNearFrontier || waiterNeedsMore) {
+          resumeWorker(worker);
+          lastProgress = Date.now();
+          pausedSince = 0;
+        }
+      } else {
+        pausedSince = 0;
+        if (produced > 0 && worker.endSeg >= job.lastRequestedSeg + vodLookaheadSegments &&
+            !hasWaiterBeyond(job, worker.endSeg + 1)) {
+          pauseWorker(worker);
+          pausedSince = Date.now();
+        } else {
+          const remaining = startupLimit - (Date.now() - startedAt);
+          if (produced === 0 && remaining <= 0) { startupTimedOut = true; break; }
+          if (failureStatus) break;
+          stalled = Date.now() - Math.max(lastProgress, worker.lastResumedAt || 0) > (produced ? 45000 : 18000);
+          if (stalled) break;
+        }
+      }
+      await Promise.race([finished, pause(worker.paused ? 250 : 150)]);
     }
-    if (exitCode === undefined) child.kill();
+    if (exitCode === undefined) killChild(child);
     await finished;
     if (startupTimedOut) {
-      console.warn('[hls] tentativa %d sem buffer inicial em %d ms', generation + 1, startupLimit);
-      if (!job.controller.signal.aborted && startupLimit === 10000) {
-        quarantine(video.source.url, '4K sem dois segmentos HLS em 10 s');
+      console.warn('[hls] worker=%d tentativa=%d sem primeiro segmento em %d ms', worker.id, attemptId + 1, startupLimit);
+      if (!worker.controller.signal.aborted && !job.controller.signal.aborted &&
+          offset === 0 && startupLimit === 14000) {
+        quarantine(video.source.url, '4K sem segmento inicial em 14 s');
       }
-      return false;
+      return { ok: false, produced };
     }
-    if (!failureStatus || job.ready) {
-      await importSegments();
-      publishSegments(true);
+    if (!failureStatus || produced > 0) await importSegments();
+    if (failureStatus && produced === 0) {
+      console.warn('[play] FFmpeg HTTP %s na tentativa %d, tentando próxima', failureStatus, attemptId + 1);
+      return { ok: false, produced };
     }
-    if (failureStatus) {
-      console.warn('[play] FFmpeg HTTP %s na fonte %d, tentando próxima', failureStatus, generation + 1);
-      return false;
-    }
-    const complete = published > 0 && (!initial || job.ready) &&
-      (exitCode === 0 || job.seconds >= duration - 2) && job.seconds >= duration - 3;
-    if (!complete && !job.cancelled) {
+    const eofReached = exitCode === 0 && !worker.controller.signal.aborted;
+    if (!eofReached && !worker.controller.signal.aborted && !job.cancelled && produced === 0) {
       const reason = /connection reset|timed out|end of file|I\/O error|broken pipe|invalid data/i.exec(stderrTail)?.[0];
-      console.warn('[play] mux %s/%s fonte %d: %s/%s s; saída %s; %s', job.type, job.id, generation + 1,
-        job.seconds.toFixed(2), duration.toFixed(2), exitCode,
-        stalled ? 'sem segmentos novos no prazo' : reason || 'fim antes da duração esperada');
+      console.warn('[play] mux %s/%s worker=%d: 0 segs; saída %s; %s',
+        job.type, job.id, worker.id, exitCode, stalled ? 'sem progresso' : reason || 'falha no stream');
     }
-    return complete;
+    return { ok: eofReached, produced, eofReached };
   } finally {
-    if (exitCode === undefined) child.kill();
+    if (exitCode === undefined) killChild(child);
     audioPipe.abort();
     await feedingAudio;
-    job.child = null;
+    worker.child = null;
+    worker.paused = false;
   }
 }
 
@@ -1345,58 +1426,211 @@ function playbackIdentity(token) {
 }
 
 function newJob(identity, pairs = []) {
-  return { ...identity, audioOffsetSeconds: config.audioOffsetSeconds || 0, pairs: selectFallback(pairs), segments: [], files: new Set(),
-    localAudio: new Map(), controller: new AbortController(), seconds: 0, target: 8, generationBase: randomBytes(5).readUIntBE(0, 5), touched: Date.now() };
+  return {
+    ...identity,
+    audioOffsetSeconds: config.audioOffsetSeconds || 0,
+    pairs: selectFallback(pairs),
+    activePairIndex: 0,
+    duration: 0,
+    totalSegments: 0,
+    directory: null,
+    readyFiles: new Map(),
+    localAudio: new Map(),
+    waiters: new Set(),
+    controller: new AbortController(),
+    touched: Date.now(),
+    lastRequestedSeg: 0,
+    seekSeq: 0,
+    activeWorker: null,
+    initPromise: null,
+    hasActiveSlot: false,
+    ready: false,
+    ended: false,
+    cancelled: false
+  };
 }
 
-async function start(job) {
-  activeJobs++;
+async function initJob(job) {
   try {
-    job.directory = await mkdtemp(join(tmpdir(), 'meustreammux-' + process.pid + '-'));
     const cached = searches.get(job.type + '/' + job.id);
-    if (cached && cached.expiry >= Date.now()) job.pairs = playbackPairs(await cached.result, job);
-    let generation = 0;
-    let resumptions = 0;
-    let emptyAttempts = 0;
-    const active = () => !job.cancelled && Date.now() - job.touched < sessionIdle;
-    async function tryPairs(pairs) {
-      for (const pair of pairs) {
-        if (job.seconds && Math.abs(pair.duration - job.pairs[0].duration) > 5) continue;
-        while (active() && pairAvailable(pair) && pair.duration - job.seconds >= 0.5) {
-          const before = job.seconds;
-          if (before > 0) {
-            if (resumptions >= 30 || before >= pair.duration - 10) break;
-            await pause(1500);
-            if (!active() || !pairAvailable(pair)) break;
-            resumptions++;
-          }
-          job.completed = await mux(job, pair, generation++);
-          if (job.completed) return true;
-          const advanced = job.seconds - before;
-          emptyAttempts = advanced === 0 ? emptyAttempts + 1 : 0;
-          if (emptyAttempts >= 3) {
-            job.exhaustedWithoutProgress = true;
-            return true;
-          }
-          if (advanced < 15 && (advanced > 0 || before === 0)) break;
-        }
-      }
+    if (cached && cached.expiry >= Date.now()) {
+      job.pairs = playbackPairs(await cached.result, job);
+    }
+    if (!job.pairs.length && !job.cancelled) {
+      const refreshed = await findSources(job.type, job.id, config, 9000, false);
+      job.pairs = playbackPairs(refreshed, job);
+    }
+    const pair = job.pairs[0];
+    if (!pair || !Number.isFinite(pair.duration) || pair.duration <= 0) {
+      job.ended = true;
       return false;
     }
-    if (await tryPairs(job.pairs)) return;
-    if (!job.ready && active()) {
-      const refreshed = await findSources(job.type, job.id, config, 9000, false);
-      const pairs = playbackPairs(refreshed, job);
-      if (!job.pairs.length) job.pairs = pairs;
-      await tryPairs(pairs);
-    }
-  } finally {
-    job.controller.abort();
-    await Promise.all([...job.localAudio.values()].map(capture => capture.done));
+    job.duration = pair.duration;
+    const whole = Math.floor(job.duration / vodSegmentSeconds);
+    const tail = job.duration - whole * vodSegmentSeconds;
+    job.totalSegments = Math.max(1, whole + (tail >= 1 ? 1 : 0));
+    job.directory ||= await mkdtemp(join(tmpdir(), 'meustreammux-' + process.pid + '-'));
+    job.ready = true;
+    return true;
+  } catch (error) {
+    mediaLog('hls', 'Falha ao inicializar VOD: ' + (error.code || error.name) + ' ' + error.message);
     job.ended = true;
-    job.pairs = [];
-    activeJobs--;
+    return false;
   }
+}
+
+function buildVodPlaylist(job) {
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-TARGETDURATION:' + vodTargetDuration,
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-PLAYLIST-TYPE:VOD'
+  ];
+  for (let i = 0; i < job.totalSegments; i++) {
+    const remaining = job.duration - i * vodSegmentSeconds;
+    const segDur = i === job.totalSegments - 1
+      ? Math.max(0.5, remaining)
+      : vodSegmentSeconds;
+    lines.push('#EXTINF:' + segDur.toFixed(3) + ',', 'seg-' + String(i).padStart(6, '0') + '.ts');
+  }
+  lines.push('#EXT-X-ENDLIST', '');
+  return lines.join('\n');
+}
+
+function stopWorker(job, worker) {
+  if (!worker) return;
+  worker.ended = true;
+  worker.controller.abort();
+  killChild(worker.child);
+  if (worker.audioCapture) {
+    worker.audioCapture.aborted = true;
+    killChild(worker.audioCapture.child);
+  }
+  for (const dir of worker.runDirs) {
+    // Keep directories whose segments are still referenced in job.readyFiles; sweep handles stale ones on cleanup.
+    let referenced = false;
+    for (const info of job.readyFiles.values()) {
+      if (info.path.startsWith(dir + '/')) { referenced = true; break; }
+    }
+    if (!referenced) rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function launchWorker(job, startSeg) {
+  const previous = job.activeWorker;
+  if (previous) stopWorker(job, previous);
+  const worker = {
+    id: ++job.seekSeq,
+    startSeg,
+    nextExpectedSeg: startSeg,
+    endSeg: startSeg - 1,
+    paused: false,
+    lastResumedAt: Date.now(),
+    controller: new AbortController(),
+    child: null,
+    audioCapture: null,
+    runDirs: new Set(),
+    ended: false,
+    eofReached: false,
+    failed: false
+  };
+  job.activeWorker = worker;
+  if (!job.hasActiveSlot) {
+    job.hasActiveSlot = true;
+    activeJobs++;
+  }
+  worker.done = (async () => {
+    try {
+      const orderedIndexes = [
+        ...job.pairs.keys()
+      ].sort((a, b) => (a === job.activePairIndex ? -1 : b === job.activePairIndex ? 1 : a - b));
+      let attemptId = 0;
+      for (const pairIdx of orderedIndexes) {
+        const pair = job.pairs[pairIdx];
+        if (!pair || !pairAvailable(pair)) continue;
+        let cursorSeg = Math.max(startSeg, worker.endSeg + 1);
+        let emptyAttempts = 0;
+        while (cursorSeg < job.totalSegments && !worker.controller.signal.aborted &&
+            !job.cancelled && Date.now() - job.touched < sessionIdle) {
+          const result = await muxChunked(job, worker, pair, cursorSeg, attemptId++);
+          if (worker.controller.signal.aborted || job.cancelled) return;
+          if (result.produced > 0) {
+            job.activePairIndex = pairIdx;
+            emptyAttempts = 0;
+          } else {
+            emptyAttempts++;
+          }
+          if (result.eofReached || worker.endSeg >= job.totalSegments - 1) {
+            worker.eofReached = true;
+            return;
+          }
+          if (emptyAttempts >= 2) break;
+          cursorSeg = Math.max(cursorSeg + 1, worker.endSeg + 1);
+          await pause(800);
+        }
+      }
+      if (!worker.controller.signal.aborted) worker.failed = true;
+    } finally {
+      worker.ended = true;
+      wakeJobWaiters(job);
+      if (job.activeWorker === worker && job.hasActiveSlot) {
+        job.hasActiveSlot = false;
+        activeJobs--;
+      }
+    }
+  })();
+  return worker;
+}
+
+async function ensureSegment(job, targetSeg, req, res) {
+  const existing = job.readyFiles.get(targetSeg);
+  if (existing) {
+    const worker = job.activeWorker;
+    if (worker?.paused && targetSeg >= worker.endSeg - vodResumeThreshold) resumeWorker(worker);
+    return existing;
+  }
+  let worker = job.activeWorker;
+  const workerCovers = worker && !worker.ended &&
+    targetSeg >= worker.nextExpectedSeg && targetSeg <= worker.endSeg + 6;
+  if (workerCovers) {
+    if (worker.paused) resumeWorker(worker);
+  } else {
+    if (!job.hasActiveSlot && activeJobs >= maxActiveJobs) return null;
+    worker = launchWorker(job, targetSeg);
+  }
+
+  const deadline = Date.now() + 35000;
+  while (!job.readyFiles.has(targetSeg) && !job.cancelled &&
+      !req.destroyed && !res.destroyed && Date.now() < deadline) {
+    if (worker.eofReached && targetSeg === job.totalSegments - 1) {
+      return job.readyFiles.get(targetSeg - 1) || null;
+    }
+    if (worker.ended && job.activeWorker === worker) {
+      if (worker.failed) return null;
+      break;
+    }
+    if (job.activeWorker !== worker) {
+      worker = job.activeWorker;
+      if (!worker) break;
+    }
+    await new Promise(resolve => {
+      let timer;
+      const wake = () => {
+        clearTimeout(timer);
+        job.waiters.delete(wake);
+        req.off('close', wake);
+        res.off('close', wake);
+        resolve();
+      };
+      wake.seg = targetSeg;
+      job.waiters.add(wake);
+      req.once('close', wake);
+      res.once('close', wake);
+      timer = setTimeout(wake, 300);
+    });
+  }
+  return job.readyFiles.get(targetSeg) || null;
 }
 
 function json(res, status, value) {
@@ -1733,69 +1967,72 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, response);
     }
 
-    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|part-\d+-\d+\.ts)$/.exec(path);
+    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|seg-(\d{1,6})\.ts)$/.exec(path);
     const identity = hls && playbackIdentity(hls[1]);
     if (!identity) return json(res, 404, {});
     let job = playback.get(hls[1]);
     const file = hls[2];
     if (file === 'index.m3u8') {
-      // Deliver the end marker once to an active player; a later GET is a replay.
       if (!job && req.method === 'HEAD') {
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
         return res.end();
       }
-      if (!job || (req.method === 'GET' && job.ended && (job.cancelled || !job.ready || job.endSent))) {
-        if (activeJobs >= maxActiveJobs || (!job && playback.size >= maxPlaybackSessions)) return json(res, 503, {});
+      if (!job || (req.method === 'GET' && job.ended && (job.cancelled || !job.ready))) {
+        if (!job && playback.size >= maxPlaybackSessions) return json(res, 503, {});
         const previous = job;
         job = newJob(identity);
-        playback.delete(hls[1]); // Refresh insertion order when an existing token starts a new session.
+        playback.delete(hls[1]);
         playback.set(hls[1], job);
         if (previous?.directory) pendingCleanup.add(previous.directory);
       }
       job.touched = Date.now();
-      if (req.method === 'HEAD' && !job.started) {
-        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
         return res.end();
       }
-      if (!job.started) {
-        if (activeJobs >= maxActiveJobs) return json(res, 503, { error: 'Limite de reproduções simultâneas atingido (' + maxActiveJobs + ').' });
-        job.started = true;
-        console.log('[hls] GET playlist %s/%s', job.type, job.id);
-        start(job).catch(error => {
-          mediaLog('hls', 'Falha ao iniciar: ' + (error.code || error.name) + ' ' + error.message);
-          job.ended = true;
-        });
+      if (!job.initPromise) {
+        console.log('[hls] GET playlist VOD %s/%s', job.type, job.id);
+        job.initPromise = initJob(job);
       }
-      const deadline = Date.now() + 24000;
-      while (!job.ready && !job.ended && !res.destroyed && Date.now() < deadline) await pause(200);
+      const ready = await job.initPromise;
       if (res.destroyed) return;
-      if (!job.ready && !job.ended) res.setHeader('Retry-After', '2');
-      if (!job.ready) {
-        const status = job.ended ? 502 : 503;
-        console.warn('[hls] %s/%s HTTP %d: playlist sem segmentos suficientes; %d publicados',
-          job.type, job.id, status, job.files.size);
-        return json(res, status, { error: 'Nenhuma combinação iniciou a reprodução.' });
+      if (!ready || !job.totalSegments) {
+        playback.delete(hls[1]);
+        if (job.directory) pendingCleanup.add(job.directory);
+        return json(res, 502, { error: 'Nenhuma combinação iniciou a reprodução.' });
       }
-      if (job.ended && !job.completed && !job.exhaustedWithoutProgress) {
-        if (req.method === 'GET') job.endSent = true;
-        console.warn('[hls] %s/%s HTTP 502: mux incompleto após %s s', job.type, job.id, job.seconds.toFixed(2));
-        return json(res, 502, { error: 'A reprodução foi interrompida antes do fim.' });
+      if (!job.activeWorker && !job.readyFiles.size && activeJobs < maxActiveJobs) {
+        launchWorker(job, 0);
       }
-      const playlist = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:' + job.target,
-        '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-PLAYLIST-TYPE:EVENT', ...job.segments,
-        ...(job.ended && (job.completed || job.exhaustedWithoutProgress) ? ['#EXT-X-ENDLIST'] : []), ''].join('\n');
-      if (job.ended && req.method === 'GET') job.endSent = true;
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
-      return res.end(req.method === 'HEAD' ? undefined : playlist);
+      return res.end(buildVodPlaylist(job));
     }
-    if (!job) return json(res, 404, {});
+    const segIdx = Number(hls[3]);
+    if (!job) {
+      if (playback.size >= maxPlaybackSessions) return json(res, 503, {});
+      job = newJob(identity);
+      playback.set(hls[1], job);
+      job.initPromise = initJob(job);
+    }
     job.touched = Date.now();
-    if (!job.files.has(file)) return json(res, 404, {});
-    const segment = join(job.directory, file);
-    const details = await stat(segment);
-    res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': details.size });
-    if (req.method === 'HEAD') return res.end();
-    const body = createReadStream(segment);
+    if (!(await (job.initPromise ||= initJob(job))) || segIdx < 0 || segIdx >= job.totalSegments) {
+      return json(res, 404, {});
+    }
+    job.lastRequestedSeg = segIdx;
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    const readySeg = await ensureSegment(job, segIdx, req, res);
+    if (res.destroyed || req.destroyed) return;
+    if (!readySeg) {
+      return json(res, !job.hasActiveSlot && activeJobs >= maxActiveJobs ? 503 : 502,
+        { error: 'Falha ao gerar o segmento solicitado.' });
+    }
+    const details = await stat(readySeg.path).catch(() => null);
+    if (!details?.isFile()) return json(res, 404, {});
+    res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': details.size, 'Cache-Control': 'no-store' });
+    const body = createReadStream(readySeg.path);
     res.on('close', () => body.destroy());
     body.on('error', () => res.destroy());
     body.pipe(res);
@@ -1816,12 +2053,18 @@ async function sweep() {
     for (const [id, entry] of searches) if (entry.expiry < now) searches.delete(id);
     for (const [id, job] of playback) {
       if (now - job.touched < sessionIdle) continue;
-      if (job.started && !job.ended) {
-        job.cancelled = true;
-        job.controller.abort();
-        job.child?.kill();
+      job.cancelled = true;
+      job.ended = true;
+      job.controller.abort();
+      if (job.activeWorker && !job.activeWorker.ended) {
+        stopWorker(job, job.activeWorker);
         continue;
       }
+      for (const capture of job.localAudio.values()) {
+        capture.aborted = true;
+        killChild(capture.child);
+      }
+      wakeJobWaiters(job);
       playback.delete(id);
       if (job.directory) pendingCleanup.add(job.directory);
     }
