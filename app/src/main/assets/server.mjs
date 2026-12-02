@@ -1324,8 +1324,10 @@ async function prepareAudio(job, audio, startOffset = 0, workerSignal, copyts = 
   const signal = workerSignal ? AbortSignal.any([job.controller.signal, workerSignal]) : job.controller.signal;
   const source = await resolveMedia(audio.source, signal);
   const maxBytes = 512 * 1024 * 1024;
+  const trimSeek = copyts && startOffset > 0 ? ['-ss', startOffset.toFixed(3)] : [];
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin', '-y',
-    ...(copyts ? ['-copyts'] : []), ...mediaInput(source, startOffset), '-map', '0:' + audio.track.index, '-c:a', 'copy',
+    ...(copyts ? ['-copyts'] : []), ...mediaInput(source, startOffset), ...trimSeek,
+    '-vn', '-sn', '-dn', '-map', '0:' + audio.track.index, '-c:a', 'copy',
     '-live', '1', '-cluster_time_limit', '0', '-flush_packets', '1',
     '-fs', String(maxBytes), '-progress', 'pipe:1', '-f', 'matroska', path],
   { signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1468,6 +1470,7 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
   const useCopyTsSeek = !sameInput && offset > 0;
   let inputs;
   let localAudio;
+  let audioItsOffset = 0;
   try {
     const remoteVideo = await resolveMedia(video.source, worker.controller.signal);
     if (!sameInput) {
@@ -1475,6 +1478,7 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
       if (useCopyTsSeek) {
         const kf = await probeSeekKeyframe(remoteVideo, offset, worker.controller.signal);
         audioSeek = Math.max(0, kf - adjustment);
+        audioItsOffset = audioSeek + adjustment;
       }
       try {
         localAudio = await prepareAudio(job, audio, audioSeek, worker.controller.signal, useCopyTsSeek);
@@ -1489,7 +1493,7 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
     }
     inputs = useCopyTsSeek ? ['-copyts', ...mediaInput(remoteVideo, offset)] : mediaInput(remoteVideo, offset);
     if (localAudio) {
-      if (useCopyTsSeek && adjustment !== 0) inputs.push('-itsoffset', adjustment.toFixed(3));
+      if (useCopyTsSeek && audioItsOffset !== 0) inputs.push('-itsoffset', audioItsOffset.toFixed(3));
       inputs.push('-protocol_whitelist', 'pipe', '-f', 'matroska', '-i', 'pipe:0');
     }
   } catch (error) {
