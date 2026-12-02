@@ -1,56 +1,199 @@
-# MeuStreamMux-Docker
+<div align="center">
+  <img src="app/src/main/assets/logo.svg" alt="MeuStreamMux" width="88" height="88" />
+  <h1>MeuStreamMux-Docker</h1>
+  <p>
+    <strong>Servidor Docker para parear vídeos 4K HDR / 1080p com áudio dublado em Português (PT-BR) em tempo real via HLS para Android TV, Nuvio e Stremio.</strong>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Docker-Node%2022%20Alpine-2496ED?logo=docker&logoColor=white" alt="Docker Node 22 Alpine" />
+    <img src="https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white" alt="FFmpeg" />
+    <img src="https://img.shields.io/badge/ZimaOS%20%2F%20CasaOS-Pronto-7B42BC" alt="ZimaOS / CasaOS" />
+    <img src="https://img.shields.io/badge/Motor-v1.4.0-65DDFF" alt="Motor v1.4.0" />
+  </p>
+  <p>
+    Fork adaptado de <a href="https://github.com/darkk2493/MeuStreamMux-Android">darkk2493/MeuStreamMux-Android</a> para execução centralizada em servidores domésticos (ZimaOS, CasaOS, homelab Docker).
+  </p>
+</div>
 
-Fork de [`darkk2493/MeuStreamMux-Android`](https://github.com/darkk2493/MeuStreamMux-Android) adaptado para rodar o motor **MeuStreamMux 1.4.0** em **Docker / ZimaOS**, centralizando cache e muxing HLS 4K HDR/1080p + áudio PT-BR para múltiplas Android TVs na rede local.
+---
 
-## O que mudou para Docker / ZimaOS
+## Por que rodar em Docker no servidor em vez do APK na TV?
 
-- **`Dockerfile` + `docker-compose.yml` + `deploy-zimaos.sh`**: empacota `server.mjs`, `configure.html` e `logo.svg` sobre `node:22-alpine` + `ffmpeg`/`ffprobe`, com `tmpfs` para segmentos HLS e healthcheck em `/healthz`.
-- **`STREAMMUX_ALLOW_LAN=1`**: libera o painel `/configure`, `/api/config`, `/api/status` e `/api/test-sources` para IPs privados da rede local (RFC1918) e atrás de reverse proxy HTTPS (`STREAMMUX_ORIGIN`).
-- **`STREAMMUX_MAX_JOBS=4`**: remove o limite fixo de 2 streams simultâneos para atender 3+ TVs ao mesmo tempo.
-- **TorBox**:
-  - No painel `/configure`, botão **Atalho TorBox (Torrentio)** gera a URL do Torrentio com TorBox e trackers PT-BR (`comando`, `bludv`, `micoleaodublado`).
-  - Também aceita qualquer manifest Stremio compatível (AIOStreams, Comet, FenixFlix) e variável opcional `TORBOX_API_KEY` na inicialização inicial.
+Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuStreamMux em um container Docker traz ganhos imediatos:
 
-## Como subir
+- **Zero manutenção nas TVs:** basta colar a URL do manifesto uma vez no Nuvio/Stremio de cada TV — sem precisar instalar APK, conceder permissões de bateria ou manter serviços em segundo plano.
+- **Mais estabilidade em 4K HDR:** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, os segmentos `.ts` e o buffer temporário de áudio `.mka` rodam em `tmpfs` (memória RAM), evitando desgaste do SSD/NVMe e engasgos.
+- **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todas as TVs da casa.
+- **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
+- **Rede local integrada:** se você já roda **AIOStreams**, **Prowlarr** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem em rede local.
 
-### Docker Compose genérico
+---
+
+## Como funciona por dentro
+
+```mermaid
+flowchart LR
+    subgraph Fontes["Fontes Stremio / Debrid / VOD"]
+        V["Vídeo 4K HDR / 1080p<br/>(Torrentio + TorBox, Comet, AIOStreams)"]
+        A["Áudio PT-BR<br/>(FenixFlix, TorBox/Debrid, IPTV M3U)"]
+    end
+
+    subgraph Mux["MeuStreamMux Docker (:7000)"]
+        P["Descoberta + FFprobe<br/>(Cache 24h · FPS · Duração · HDR)"]
+        R["Pareamento Inteligente<br/>(Δ duração ≤ 8s · Δ FPS ≤ 0.05)"]
+        F["FFmpeg Remux HLS<br/>(-c:v copy · AAC · segmentos 3s em tmpfs)"]
+        P --> R --> F
+    end
+
+    subgraph Clientes["Clientes na Rede"]
+        TV1["Android TV 1 (Nuvio / Stremio)"]
+        TV2["Android TV 2 (Nuvio / Stremio)"]
+        TV3["Android TV 3 / VLC"]
+    end
+
+    V --> P
+    A --> P
+    F --> TV1
+    F --> TV2
+    F --> TV3
+```
+
+### Etapas do fluxo
+
+1. **Descoberta e filtragem:** ao buscar um filme ou série (`/stream/{movie|series}/{id}.json`), o servidor consulta os addons cadastrados em paralelo, mantendo apenas streams com cache confirmado (TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link) ou reservas de áudio PT-BR (FenixFlix / `brasil-rd`). Streams incompatíveis (como 4K AVC ou Dolby Vision puro sem fallback HDR10) são descartados antes mesmo da sondagem.
+2. **Sondagem com cache (`ffprobe`):** analisa duração exata, taxa de quadros (FPS), resolução, perfil de cor (HDR10/SDR) e idioma das trilhas de áudio, salvando os metadados em `probe-cache.json` por 24 horas.
+3. **Plano B com IPTV M3U (VOD):** se os addons não retornarem áudio PT-BR compatível e uma lista M3U estiver configurada, o motor consulta o título no Cinemeta e verifica faixas em português na lista VOD.
+4. **Pareamento inteligente:** cruza faixas de vídeo 4K/1080p com faixas PT-BR exigindo diferença de duração de até `8s` (priorizando `≤ 1s`) e compatibilidade de FPS (`≤ 0.05` de diferença) para evitar dessincronia progressiva.
+5. **Remux ao vivo para HLS:**
+   - Se o vídeo e o áudio vêm de fontes diferentes, um processo `ffmpeg` dedicado extrai apenas a faixa de áudio escolhida para um arquivo `.mka` temporário e o entrega via `pipe:0` ao `ffmpeg` principal.
+   - O vídeo é copiado integralmente sem reencodificação (`-c:v copy`), preservando **4K HDR10/Dolby Vision** com uso mínimo de CPU.
+   - A faixa de áudio é copiada diretamente (`-c:a copy`) quando já está em AAC-LC estéreo (44.1/48 kHz) sem offset configurado; caso contrário, aplica `atrim`/`adelay` e converte para AAC 192 kbps estéreo.
+   - Os segmentos MPEG-TS de `3s` são gravados em `/tmp/mux` (`tmpfs`) com retomada automática em quedas de rede e quarentena de `12h` para fontes quebradas.
+
+---
+
+## Principais adaptações deste fork para Docker / ZimaOS
+
+- **`Dockerfile` enxuto:** baseado em `node:22-alpine` com `ffmpeg` (inclui `ffprobe`) e `tzdata`, reutilizando diretamente `app/src/main/assets/{server.mjs,configure.html,logo.svg}` sem duplicar código.
+- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources` e `/api/clear-cache` para IPs privados da rede doméstica (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
+- **Suporte multi-TV (`STREAMMUX_MAX_JOBS=4`):** substitui o limite fixo de 2 sessões simultâneas do app Android por um valor configurável via variável de ambiente.
+- **Atalho TorBox no painel Web:** botão **Atalho TorBox (Torrentio)** na aba *Fontes e Pareamento* para gerar automaticamente o manifesto do Torrentio com TorBox e trackers brasileiros (`comando`, `bludv`, `micoleaodublado`).
+- **Bootstrap opcional com `TORBOX_API_KEY`:** permite pré-configurar o Torrentio + TorBox automaticamente no primeiro boot quando `config.local.json` ainda não existe.
+- **Healthcheck nativo (`GET /healthz`):** valida que o servidor HTTP, o `ffmpeg` e o `ffprobe` estão operacionais.
+
+---
+
+## Instalação rápida
+
+### Opção 1: ZimaOS / CasaOS (automatizado)
+
+O script [`deploy-zimaos.sh`](deploy-zimaos.sh) envia o código-fonte, constrói a imagem no ZimaOS, publica no registry local (`localhost:5051`), registra a stack em `/var/lib/casaos/apps/meustreammux/docker-compose.yml` com volume persistente em `/DATA/AppData/meustreammux/data` e `tmpfs` de `2 GB` em `/tmp/mux`:
+
+```bash
+chmod +x deploy-zimaos.sh
+./deploy-zimaos.sh
+```
+
+> **Dica:** caso queira usar outro IP/usuário além do padrão (`192.168.68.19` / `raphael`), defina `ZIMA_HOST`, `ZIMA_USER` ou crie um arquivo `.env` local (ignorado pelo Git).
+
+### Opção 2: Docker Compose padrão
 
 ```bash
 STREAMMUX_IP=192.168.68.19 docker compose up -d --build
 ```
 
-### ZimaOS
+Se quiser iniciar já com TorBox pré-configurado na primeira subida:
 
 ```bash
-./deploy-zimaos.sh
+STREAMMUX_IP=192.168.68.19 TORBOX_API_KEY=sua_chave_aqui docker compose up -d --build
 ```
 
-Depois abra `http://<IP_DO_ZIMAOS>:7000/configure`, configure suas fontes (ex: Torrentio+TorBox / AIOStreams + FenixFlix ou IPTV M3U), salve e copie o **Link de Rede** (`http://<IP>:7000/a/<token>/manifest.json`) para instalar no Nuvio/Stremio de cada Android TV.
+### Opção 3: Atrás de proxy reverso HTTPS (Caddy / Traefik / Nginx)
+
+Para expor via domínio HTTPS (ex.: `https://mux.seudominio.duckdns.org`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e aponte o proxy reverso para a porta `7000`:
+
+```caddyfile
+mux.seudominio.duckdns.org {
+    reverse_proxy 192.168.68.19:7000
+}
+```
 
 ---
 
-# MeuStreamMux-Android · v1.1.0
+## Configuração com TorBox e instalação nas Android TVs
+
+1. Acesse o painel no navegador:
+   ```text
+   http://<IP_DO_SERVIDOR>:7000/configure
+   ```
+2. Na aba **Fontes e Pareamento**, adicione pelo menos uma fonte de vídeo e uma de áudio PT-BR:
+   - **TorBox via Torrentio:** clique em **Atalho TorBox (Torrentio)** e cole sua API Key obtida em [torbox.app/settings](https://torbox.app/settings?section=account).
+   - **TorBox via AIOStreams ou Comet:** configure sua chave TorBox no AIOStreams/Comet e cole a URL do `manifest.json` gerada.
+   - **Áudio PT-BR:** adicione fontes dubladas compatíveis (como FenixFlix) ou informe sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
+3. Clique em **Testar fontes ativas** e depois em **Salvar Configurações**.
+4. Vá até a aba **Links e VLC**, clique em **Copiar Link de Rede**:
+   ```text
+   http://<IP_DO_SERVIDOR>:7000/a/<token>/manifest.json
+   ```
+5. Cole esse link na área de Addons do **Nuvio** ou **Stremio** em cada Android TV da sua casa.
+   - Na **primeira busca** de um título novo, aguarde ~15–20 segundos enquanto o `ffprobe` sonda as fontes; nas buscas seguintes, o resultado vem quase instantaneamente do cache de 24h.
+
+---
+
+## Variáveis de ambiente
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `PORT` | `7000` | Porta HTTP do servidor e dos manifestos/streams HLS. |
+| `DATA_DIR` | `/data` | Diretório persistente para `config.local.json` e `probe-cache.json`. |
+| `TMPDIR` | `/tmp/mux` | Diretório temporário para `.mka` e segmentos HLS `.ts` (recomendado `tmpfs`). |
+| `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.68.19`, etc.). Obrigatório em Docker bridge. |
+| `STREAMMUX_ORIGIN` | `http://<IP>:7000` | Origem pública usada nas URLs caso acesse via HTTPS / proxy reverso. |
+| `STREAMMUX_ALLOW_LAN` | `1` (no Docker) | Libera acesso ao painel `/configure` e `/api/status` para a rede local privada (RFC1918). |
+| `STREAMMUX_MAX_JOBS` | `4` (no Docker) | Limite máximo de streams HLS ativos simultaneamente. |
+| `STREAMMUX_IDLE_MS` | `600000` (10 min) | Tempo mínimo de inatividade antes de encerrar e limpar uma sessão HLS. |
+| `TORBOX_API_KEY` | *(vazio)* | Opcional. Pré-popula Torrentio + TorBox no primeiro boot se não houver addons salvos. |
+| `TZ` | `America/Sao_Paulo` | Fuso horário do container para logs e agendamentos. |
+
+---
+
+## Endpoints principais
+
+| Rota | Método | Descrição |
+|---|---|---|
+| `/configure` | `GET` | Painel web de configuração de fontes, qualidade, ajuste fino de áudio e diagnóstico. |
+| `/a/<token>/manifest.json` | `GET` | Manifesto Stremio/Nuvio protegido por token aleatório gerado no servidor. |
+| `/hls/<token>/index.m3u8` | `GET` / `HEAD` | Playlist HLS gerada sob demanda com remux ao vivo. |
+| `/play-latest.m3u8` | `GET` | Redireciona para o último stream HLS ativo (útil para abrir no VLC). |
+| `/api/status` | `GET` | Métricas em tempo real (jobs ativos, sondagens, sessões, buscas e uso de RAM). |
+| `/healthz` | `GET` | Healthcheck leve para Docker (`200` quando servidor e FFmpeg/FFprobe estão prontos). |
+
+---
+
+## Armazenamento e desempenho
+
+- O volume `/data` guarda apenas `config.local.json` e `probe-cache.json` (alguns KB/MB).
+- O diretório `/tmp/mux` recebe os buffers temporários de áudio (`.mka`, limitados a 512 MB por faixa) e os segmentos HLS (`.ts`). O `docker-compose.yml` monta `/tmp/mux` como `tmpfs` de `2048m` (2 GB), suficiente para múltiplas TVs em 4K simultâneas sem desgaste de disco. Caso seu servidor tenha pouca RAM, reduza o `size` do `tmpfs` ou remova a diretiva `tmpfs` para gravar em disco.
+
+---
+
+## Build Android original (upstream)
+
+Este repositório mantém intacta a estrutura do app Android original ([`MeuStreamMux-Android`](https://github.com/darkk2493/MeuStreamMux-Android)) em `app/` e `.github/workflows/`.
+
+<details>
+<summary>Instruções originais do app Android (SDK 26–34)</summary>
 
 App Kotlin para celular, Android TV e TV Box, com motor MeuStreamMux 1.4.0. SDK mínimo 26 e alvo 34.
 
-## Build pelo GitHub Actions
+- Use **Actions → Build Android APK → Run workflow**. Arquitetura padrão `arm64-v8a` (ou `universal` para incluir `armeabi-v7a`).
+- Para build local no Linux: JDK 17, SDK 34, Gradle 8.7, APT, GnuPG, Python 3.10+, `binutils` e `patchelf`. Rode `bash scripts/fetch-runtime.sh arm64-v8a` e `gradle :app:assembleDebug`.
 
-Use **Actions → Build Android APK → Run workflow**. A arquitetura padrão é `arm64-v8a`. Selecione `universal` para incluir também `armeabi-v7a`.
+</details>
 
-| Opção | Assinatura e pacote | Artefato ARM64 |
-|---|---|---|
-| `preview` (padrão) | Keystore de teste versionada, pacote `com.meustreammux.android.preview`. Funciona em forks sem secrets. | `MeuStreamMux-v1.1.0-arm64-preview.apk` |
-| `release` | Keystore privada do mantenedor, pacote `com.meustreammux.android`. | `MeuStreamMux-v1.1.0-arm64.apk` |
+---
 
-A chave do preview é pública e serve a instalações de teste. Preserve o arquivo `app/signing/preview.p12` para atualizar previas existentes. O workflow verifica a assinatura e a impressão digital desse certificado. Um release oficial requer os secrets `MUX_RELEASE_KEYSTORE_BASE64`, `MUX_RELEASE_STORE_PASSWORD`, `MUX_RELEASE_KEY_ALIAS` e `MUX_RELEASE_KEY_PASSWORD`. Use a mesma chave em todos os releases e mantenha o `versionCode` crescente.
+## Créditos
 
-Para atualizar uma instalação já existente sem perder os links, o APK precisa ter o mesmo ID de pacote e a mesma assinatura da instalação anterior. Builds antigos feitos com a chave de debug temporária do GitHub só aceitam atualização por cima se essa chave original estiver disponível. O preview tem ID diferente e pode coexistir, mas começa com sua própria configuração.
-
-O workflow baixa os pacotes do Termux Main com verificação do índice APT e empacota as dependências ELF. Os avisos encontrados nos pacotes são incluídos no APK. Para build local no Linux, use JDK 17, SDK 34, Gradle 8.7, APT, GnuPG, Python 3.10+, binutils e patchelf. Rode `bash scripts/fetch-runtime.sh arm64-v8a` e `gradle :app:assembleDebug`. Para universal, passe `universal` ao script e `-PmuxAbi=universal` ao Gradle.
-
-## Reprodução
-
-O serviço segura um wake lock parcial e pede prioridade para Wi-Fi enquanto o motor está ativo. O efeito do Wi-Fi lock depende da API, do dispositivo e do estado da tela. Em 4K, o HLS procura disponibilizar três segmentos iniciais e libera com dois se o terceiro atrasar. O alvo continua em 3 s por segmento e a duração efetiva depende dos quadros-chave.
-
-Abra o painel interno para cadastrar as fontes e copie o manifesto local ou de rede para o Nuvio. Use **Desligar Servidor** no app ou na notificação para encerrar o motor.
-
+- Projeto original e motor MeuStreamMux: [**darkk2493/MeuStreamMux-Android**](https://github.com/darkk2493/MeuStreamMux-Android)
+- Adaptação Docker, ZimaOS, suporte multi-TV e atalho TorBox: [**raphaelfuchter**](https://github.com/raphaelfuchter)
