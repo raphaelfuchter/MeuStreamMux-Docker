@@ -1,44 +1,21 @@
-name: meustreammux
 services:
   meustreammux:
     container_name: meustreammux
-    image: localhost:5051/meustreammux:latest
     build: .
-    pull_policy: always
     restart: unless-stopped
-    network_mode: bridge
     ports:
-      - target: 7000
-        published: "7000"
-        protocol: tcp
+      - "${PORT:-7000}:7000"
     environment:
       PORT: "7000"
       DATA_DIR: /data
       TMPDIR: /tmp/mux
-      STREAMMUX_IP: "${STREAMMUX_IP:-192.168.68.19}"
+      STREAMMUX_IP: "${STREAMMUX_IP:-}"
       STREAMMUX_ORIGIN: "${STREAMMUX_ORIGIN:-}"
       STREAMMUX_ALLOW_LAN: "${STREAMMUX_ALLOW_LAN:-1}"
       STREAMMUX_MAX_JOBS: "${STREAMMUX_MAX_JOBS:-4}"
       TORBOX_API_KEY: "${TORBOX_API_KEY:-}"
-      TZ: America/Sao_Paulo
+      TZ: "${TZ:-America/Sao_Paulo}"
     volumes:
-      - /DATA/AppData/meustreammux/data:/data
+      - ./data:/data
     tmpfs:
       - /tmp/mux:size=2048m
-    labels:
-      icon: https://raw.githubusercontent.com/raphaelfuchter/MeuStreamMux-Docker/main/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-      io.zimaos.app.id: zimaapp://v2app/meustreammux
-x-casaos:
-  author: raphaelfuchter
-  category: Media
-  hostname: ""
-  icon: https://raw.githubusercontent.com/raphaelfuchter/MeuStreamMux-Docker/main/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-  index: /configure
-  is_uncontrolled: false
-  main: meustreammux
-  port_map: "7000"
-  scheme: http
-  store_app_id: meustreammux
-  title:
-    custom: MeuStreamMux
-    en_US: MeuStreamMux

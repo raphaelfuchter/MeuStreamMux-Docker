@@ -7,11 +7,11 @@
   <p>
     <img src="https://img.shields.io/badge/Docker-Node%2022%20Alpine-2496ED?logo=docker&logoColor=white" alt="Docker Node 22 Alpine" />
     <img src="https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white" alt="FFmpeg" />
-    <img src="https://img.shields.io/badge/ZimaOS%20%2F%20CasaOS-Pronto-7B42BC" alt="ZimaOS / CasaOS" />
+    <img src="https://img.shields.io/badge/Multi--TV-HLS%20Ao%20Vivo-7B42BC" alt="Multi-TV HLS" />
     <img src="https://img.shields.io/badge/Motor-v1.4.0-65DDFF" alt="Motor v1.4.0" />
   </p>
   <p>
-    Fork adaptado de <a href="https://github.com/darkk2493/MeuStreamMux-Android">darkk2493/MeuStreamMux-Android</a> para execução centralizada em servidores domésticos (ZimaOS, CasaOS, homelab Docker).
+    Fork adaptado de <a href="https://github.com/darkk2493/MeuStreamMux-Android">darkk2493/MeuStreamMux-Android</a> para execução centralizada em qualquer servidor, NAS ou homelab via Docker.
   </p>
 </div>
 
@@ -23,9 +23,9 @@ Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuS
 
 - **Zero manutenção nas TVs:** basta colar a URL do manifesto uma vez no Nuvio/Stremio de cada TV — sem precisar instalar APK, conceder permissões de bateria ou manter serviços em segundo plano.
 - **Mais estabilidade em 4K HDR:** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, os segmentos `.ts` e o buffer temporário de áudio `.mka` rodam em `tmpfs` (memória RAM), evitando desgaste do SSD/NVMe e engasgos.
-- **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todas as TVs da casa.
+- **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todos os dispositivos da rede.
 - **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
-- **Rede local integrada:** se você já roda **AIOStreams**, **Prowlarr** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem em rede local.
+- **Rede local integrada:** se você já hospeda **AIOStreams**, **Comet** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem com latência mínima na rede local.
 
 ---
 
@@ -34,8 +34,8 @@ Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuS
 ```mermaid
 flowchart LR
     subgraph Fontes["Fontes Stremio / Debrid / VOD"]
-        V["Vídeo 4K HDR / 1080p<br/>(Torrentio + TorBox, Comet, AIOStreams)"]
-        A["Áudio PT-BR<br/>(FenixFlix, TorBox/Debrid, IPTV M3U)"]
+        V["Vídeo 4K HDR / 1080p<br/>(Torrentio + TorBox/RD, Comet, AIOStreams)"]
+        A["Áudio PT-BR<br/>(FenixFlix, Debrid, IPTV M3U)"]
     end
 
     subgraph Mux["MeuStreamMux Docker (:7000)"]
@@ -72,10 +72,10 @@ flowchart LR
 
 ---
 
-## Principais adaptações deste fork para Docker / ZimaOS
+## Principais adaptações deste fork para Docker
 
 - **`Dockerfile` enxuto:** baseado em `node:22-alpine` com `ffmpeg` (inclui `ffprobe`) e `tzdata`, reutilizando diretamente `app/src/main/assets/{server.mjs,configure.html,logo.svg}` sem duplicar código.
-- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources` e `/api/clear-cache` para IPs privados da rede doméstica (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
+- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources` e `/api/clear-cache` para IPs privados da rede local (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
 - **Suporte multi-TV (`STREAMMUX_MAX_JOBS=4`):** substitui o limite fixo de 2 sessões simultâneas do app Android por um valor configurável via variável de ambiente.
 - **Atalho TorBox no painel Web:** botão **Atalho TorBox (Torrentio)** na aba *Fontes e Pareamento* para gerar automaticamente o manifesto do Torrentio com TorBox e trackers brasileiros (`comando`, `bludv`, `micoleaodublado`).
 - **Bootstrap opcional com `TORBOX_API_KEY`:** permite pré-configurar o Torrentio + TorBox automaticamente no primeiro boot quando `config.local.json` ainda não existe.
@@ -85,36 +85,45 @@ flowchart LR
 
 ## Instalação rápida
 
-### Opção 1: ZimaOS / CasaOS (automatizado)
+### Opção 1: Docker Compose
 
-O script [`deploy-zimaos.sh`](deploy-zimaos.sh) envia o código-fonte, constrói a imagem no ZimaOS, publica no registry local (`localhost:5051`), registra a stack em `/var/lib/casaos/apps/meustreammux/docker-compose.yml` com volume persistente em `/DATA/AppData/meustreammux/data` e `tmpfs` de `2 GB` em `/tmp/mux`:
-
-```bash
-chmod +x deploy-zimaos.sh
-./deploy-zimaos.sh
-```
-
-> **Dica:** caso queira usar outro IP/usuário além do padrão (`192.168.68.19` / `raphael`), defina `ZIMA_HOST`, `ZIMA_USER` ou crie um arquivo `.env` local (ignorado pelo Git).
-
-### Opção 2: Docker Compose padrão
+Clone o repositório e suba o container informando o IP do seu servidor na variável `STREAMMUX_IP` (para que os links gerados para as TVs apontem para o IP da máquina na LAN, e não para o IP interno da bridge Docker):
 
 ```bash
-STREAMMUX_IP=192.168.68.19 docker compose up -d --build
+git clone https://github.com/raphaelfuchter/MeuStreamMux-Docker.git
+cd MeuStreamMux-Docker
+STREAMMUX_IP=192.168.1.50 docker compose up -d --build
 ```
 
 Se quiser iniciar já com TorBox pré-configurado na primeira subida:
 
 ```bash
-STREAMMUX_IP=192.168.68.19 TORBOX_API_KEY=sua_chave_aqui docker compose up -d --build
+STREAMMUX_IP=192.168.1.50 TORBOX_API_KEY=sua_chave_aqui docker compose up -d --build
+```
+
+### Opção 2: Docker CLI puro
+
+```bash
+docker build -t meustreammux:latest .
+docker run -d \
+  --name meustreammux \
+  --restart unless-stopped \
+  -p 7000:7000 \
+  -e STREAMMUX_IP=192.168.1.50 \
+  -e STREAMMUX_ALLOW_LAN=1 \
+  -e STREAMMUX_MAX_JOBS=4 \
+  -v "$(pwd)/data:/data" \
+  --mount type=tmpfs,destination=/tmp/mux,tmpfs-size=2147483648 \
+  meustreammux:latest
 ```
 
 ### Opção 3: Atrás de proxy reverso HTTPS (Caddy / Traefik / Nginx)
 
-Para expor via domínio HTTPS (ex.: `https://mux.seudominio.duckdns.org`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e aponte o proxy reverso para a porta `7000`:
+Para expor via domínio HTTPS (ex.: `https://mux.seudominio.com`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e aponte o proxy reverso para a porta `7000`:
 
 ```caddyfile
-mux.seudominio.duckdns.org {
-    reverse_proxy 192.168.68.19:7000
+mux.seudominio.com {
+    reverse_proxy 127.0.0.1:7000
 }
 ```
 
@@ -128,7 +137,7 @@ mux.seudominio.duckdns.org {
    ```
 2. Na aba **Fontes e Pareamento**, adicione pelo menos uma fonte de vídeo e uma de áudio PT-BR:
    - **TorBox via Torrentio:** clique em **Atalho TorBox (Torrentio)** e cole sua API Key obtida em [torbox.app/settings](https://torbox.app/settings?section=account).
-   - **TorBox via AIOStreams ou Comet:** configure sua chave TorBox no AIOStreams/Comet e cole a URL do `manifest.json` gerada.
+   - **TorBox / outros Debrids via AIOStreams ou Comet:** configure sua chave Debrid no AIOStreams/Comet e cole a URL do `manifest.json` gerada.
    - **Áudio PT-BR:** adicione fontes dubladas compatíveis (como FenixFlix) ou informe sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
 3. Clique em **Testar fontes ativas** e depois em **Salvar Configurações**.
 4. Vá até a aba **Links e VLC**, clique em **Copiar Link de Rede**:
@@ -147,7 +156,7 @@ mux.seudominio.duckdns.org {
 | `PORT` | `7000` | Porta HTTP do servidor e dos manifestos/streams HLS. |
 | `DATA_DIR` | `/data` | Diretório persistente para `config.local.json` e `probe-cache.json`. |
 | `TMPDIR` | `/tmp/mux` | Diretório temporário para `.mka` e segmentos HLS `.ts` (recomendado `tmpfs`). |
-| `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.68.19`, etc.). Obrigatório em Docker bridge. |
+| `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.1.50`, etc.). Obrigatório em Docker bridge. |
 | `STREAMMUX_ORIGIN` | `http://<IP>:7000` | Origem pública usada nas URLs caso acesse via HTTPS / proxy reverso. |
 | `STREAMMUX_ALLOW_LAN` | `1` (no Docker) | Libera acesso ao painel `/configure` e `/api/status` para a rede local privada (RFC1918). |
 | `STREAMMUX_MAX_JOBS` | `4` (no Docker) | Limite máximo de streams HLS ativos simultaneamente. |
@@ -196,4 +205,4 @@ App Kotlin para celular, Android TV e TV Box, com motor MeuStreamMux 1.4.0. SDK 
 ## Créditos
 
 - Projeto original e motor MeuStreamMux: [**darkk2493/MeuStreamMux-Android**](https://github.com/darkk2493/MeuStreamMux-Android)
-- Adaptação Docker, ZimaOS, suporte multi-TV e atalho TorBox: [**raphaelfuchter**](https://github.com/raphaelfuchter)
+- Adaptação Docker, suporte multi-TV e atalho TorBox: [**raphaelfuchter**](https://github.com/raphaelfuchter)
