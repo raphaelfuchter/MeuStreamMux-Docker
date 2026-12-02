@@ -2084,6 +2084,10 @@ async function recoverOrphans() {
   for (const entry of await readdir(tmpdir(), { withFileTypes: true })) {
     const name = /^meustreammux-(\d+)-[a-zA-Z0-9]{6}$/.exec(entry.name);
     if (!entry.isDirectory() || !name) continue;
+    if (Number(name[1]) === process.pid) {
+      pendingCleanup.add(join(tmpdir(), entry.name));
+      continue;
+    }
     try { process.kill(Number(name[1]), 0); }
     catch (error) {
       if (error.code === 'ESRCH') pendingCleanup.add(join(tmpdir(), entry.name));
