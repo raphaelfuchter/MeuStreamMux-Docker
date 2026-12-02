@@ -363,13 +363,13 @@ function torBoxLibrary(label) {
 }
 
 function immediateCacheLabel(label) {
-  return torBoxLibrary(label) || /⚡|\[(?:TB|TorBox)\s*\+?\]/iu.test(label);
+  return torBoxLibrary(label) || /⚡|🌩️|\[(?:TB|TorBox)\s*\+?\]/iu.test(label);
 }
 
 function pendingDownload(stream, label) {
   const status = [stream.cached, stream.isCached, stream.behaviorHints?.cached, stream.behaviorHints?.isCached];
   return status.includes(false) ||
-    /⏳|⌛|\b(?:uncached|not[ ._-]+cached|sem[ ._-]+cache|cache[ ._-]+miss|download(?:ing)?|queued|pending)\b|\[(?:TB|TorBox)-\]/iu.test(label);
+    /⏳|⌛|☁️|\b(?:uncached|not[ ._-]+cached|sem[ ._-]+cache|cache[ ._-]+miss|download(?:ing)?|queued|pending)\b|\[(?:TB|TorBox)-\]/iu.test(label);
 }
 
 function announcedCached(stream, label) {
@@ -392,6 +392,7 @@ function debridOrDownload(url) {
 
 function audioReserve(stream, release, role, host, url) {
   if (pendingDownload(stream, release) || stream.infoHash || debridOrDownload(url)) return false;
+  if (role === 'froststream') return portugueseHint.test(release);
   const brazilRD = /^brasil-rd(?:[.-]|$)/i.test(host);
   if (role !== 'fenix' && (!brazilRD || !portugueseHint.test(release))) return false;
   return /\.(?:mp4|mkv|webm|m3u8|m4a|aac|mp3|flac|ts)$/i.test(url.pathname) ||
@@ -727,8 +728,10 @@ function playbackPairs(pairs, identity) {
 
 function addonRole(host) {
   if (/^fenixflix(?:[.-]|$)/i.test(host)) return 'fenix';
+  if (/^froststream(?:[.-]|$)/i.test(host)) return 'froststream';
   if (host === 'torrentio.strem.fun' || /^torrentio(?:[.-]|$)/i.test(host)) return 'torrentio';
   if (/^comet(?:[.-]|$)/i.test(host)) return 'comet';
+  if (/^meteor/i.test(host)) return 'meteor';
   if (/^aiostreams(?:[.-]|$)/i.test(host)) return 'proxy';
   return 'other';
 }
@@ -870,8 +873,8 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
       const audio = readyCandidates.find(({ stream }) => stream.preferredAudio);
       const video = heavyCandidates.find(({ stream }) => stream !== audio?.stream) ||
         readyCandidates.find(({ stream }) => stream.preferredVideo && stream !== audio?.stream);
-      const awaitingAudio = !audio && direct.some(queue => !queue.loaded && ['fenix', 'torrentio'].includes(queue.role));
-      const awaitingVideo = !video && direct.some(queue => !queue.loaded && ['comet', 'torrentio'].includes(queue.role));
+      const awaitingAudio = !audio && direct.some(queue => !queue.loaded && ['fenix', 'froststream', 'torrentio'].includes(queue.role));
+      const awaitingVideo = !video && direct.some(queue => !queue.loaded && ['comet', 'torrentio', 'meteor'].includes(queue.role));
       const direct4K = readyCandidates.find(({ stream }) => stream.directVideo && stream.resolutionHint === 2160);
       const fullHD = readyCandidates.find(({ stream }) => heavyFullHD(stream)) ||
         readyCandidates.find(({ stream }) => stream.resolutionHint === 1080);
@@ -971,7 +974,7 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
               if (!cached && !reserve && !otherDebridVideo) { rejectedCache++; continue; }
               const videoOnly = otherDebridVideo && !cached && !reserve;
               const cachedDebridVideo = otherDebridVideo || (cached && (
-                /\[(?:TB|TorBox)\s*\+?\]|\btorbox\b/i.test(release) ||
+                /\[(?:TB|TorBox)\s*(?:\+|⚡|🌩️)?\]|\btorbox\b/iu.test(release) ||
                 /(?:^|\.)torbox\.app$/i.test(parsedURL.hostname) ||
                 /(?:^|\/)torbox(?:\/|$)/i.test(parsedURL.pathname)));
 
@@ -985,13 +988,13 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
                 libraryPriority: queue.role === 'proxy' && torBoxLibrary(release),
                 cachePriority: torBoxLibrary(release) ? 2 : Number(immediateCacheLabel(release)),
                 infoHash: typeof stream.infoHash === 'string' ? stream.infoHash.trim().toLowerCase() : '',
-                preferredAudio: !videoOnly && (reserve || queue.role === 'fenix' || portugueseHint.test(release)),
-                directVideo: ['torrentio', 'comet'].includes(queue.role) && addonRole(new URL(url).hostname) !== 'proxy',
-                preferredVideo: (queue.role === 'torrentio' || queue.role === 'comet') &&
+                preferredAudio: !videoOnly && (reserve || ['fenix', 'froststream'].includes(queue.role) || portugueseHint.test(release)),
+                directVideo: ['torrentio', 'comet', 'meteor'].includes(queue.role) && addonRole(new URL(url).hostname) !== 'proxy',
+                preferredVideo: ['torrentio', 'comet', 'meteor'].includes(queue.role) &&
                   resolutionHint(label + ' ' + filename) >= 1080 });
             } catch { /* Invalid stream URL. */ }
           }
-          const total = settings.candidateQuota ?? 15;
+          const total = settings.candidateQuota ?? Math.max(15, queues.length * 3);
           const quota = Math.floor(total / queues.length) + Number(index < total % queues.length);
           const reserves = batch.filter(stream => stream.audioReserve).slice(0, quota);
           const primary = batch.filter(stream => !stream.audioReserve);
@@ -1499,7 +1502,7 @@ function televisionStream(option, origin, type, id) {
   const warning = pair.difference > 2.5 ? ' [~' + Number(pair.difference.toFixed(1)) + 's diff]' : '';
   const title = 'Português · ' + quality + ' · ' + (size || 'Tamanho indisponível') + warning;
   const codec = { hevc: 'HEVC', h265: 'HEVC', h264: 'H.264', av1: 'AV1', mpeg2video: 'MPEG-2' };
-  const addonNames = { torrentio: 'Torrentio', comet: 'Comet', proxy: 'AIOStreams/Meteor', fenix: 'FenixFlix' };
+  const addonNames = { torrentio: 'Torrentio', comet: 'Comet', meteor: 'Meteor', proxy: 'AIOStreams/Meteor', fenix: 'FenixFlix', froststream: 'FrostStream' };
   const addonName = media => {
     const host = media.addonHost || new URL(media.url).hostname;
     if (/^brasil-?rd(?:[.-]|$)/i.test(host)) return 'Brasil RD';

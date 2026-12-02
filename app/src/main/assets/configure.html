@@ -169,7 +169,7 @@ function sourceHost(url) {
 }
 function sourceRole(row) {
   const label = [row.id, row.name, sourceHost(row.url)].join(' ');
-  if (/fenix|brasil[\s._-]*rd|iracema|pt[\s._-]*br|dublad/i.test(label)) return 'audio';
+  if (/fenix|froststream|brasil[\s._-]*rd|iracema|pt[\s._-]*br|dublad/i.test(label)) return 'audio';
   if (/torrentio|comet|aiostreams|meteor|mediafusion|debrid|torbox|v[ií]deo|https?[\s._-]+v[ií]deo/i.test(label)) return 'video';
   return 'unknown';
 }
