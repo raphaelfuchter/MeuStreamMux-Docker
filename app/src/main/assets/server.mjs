@@ -75,13 +75,16 @@ try {
   config = JSON.parse(await readFile(stateFile, 'utf8'));
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;
+  const fenixUrl = 'https://fenixflix.fenixhub.online/qualities=4k,1080p,720p,sd%7Caudio=dublado,legendado%7Ccatalogs=none/manifest.json';
   const torboxKey = String(process.env.TORBOX_API_KEY || '').trim();
+  const initialSources = [{ id: 'fenixflix', name: 'FenixFlix', url: fenixUrl, enabled: true }];
   if (torboxKey) {
     const tbUrl = 'https://torrentio.strem.fun/providers=yts,eztv,rarbg,1337x,thepiratebay,kickasstorrents,torrentgalaxy,magnetdl,horriblesubs,nyaasi,tokyotosho,anidex,rutor,rutracker,comando,bludv,micoleaodublado|torbox=' +
       encodeURIComponent(torboxKey) + '/manifest.json';
-    config.addons = [tbUrl];
-    config.sources = [{ id: 'torrentio', name: 'Torrentio', url: tbUrl, enabled: true }];
+    initialSources.unshift({ id: 'torrentio', name: 'Torrentio', url: tbUrl, enabled: true });
   }
+  config.sources = initialSources;
+  config.addons = initialSources.map(item => item.url);
   await writeFile(stateFile, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' });
 }
 const toolsReady = Promise.all([['ffprobe', ffprobe], ['ffmpeg', ffmpeg]].map(async ([name, binary]) => {

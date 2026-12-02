@@ -108,9 +108,9 @@ dialog::backdrop{background:#040710c9}dialog form{display:grid;gap:10px}
           <p class="hint">Configure sua chave Debrid no próprio addon e cole a URL do <code>manifest.json</code> resultante.</p>
         </article>
         <ol class="quick-guide">
-          <li><span>1</span><p>Cole os manifests de vídeo Debrid e de áudio PT-BR, como Brasil RD ou FenixFlix.</p></li>
+          <li><span>1</span><p>Cole os manifests de vídeo Debrid (Torrentio, Comet, Meteor) e ative fontes de áudio PT-BR como FenixFlix ou FrostStream.</p></li>
           <li><span>2</span><p>Salve as configurações.</p></li>
-          <li><span>3</span><p>No Nuvio, aguarde cerca de 20 s na primeira busca e use o ícone de atualizar.</p></li>
+          <li><span>3</span><p>No Nuvio, aguarde cerca de 15 s na primeira busca e use o ícone de atualizar se necessário.</p></li>
         </ol>
         <div class="section-head"><h3>Gerenciador de Fontes</h3><button type="button" id="test-sources" class="button subtle" disabled>Testar fontes ativas</button></div>
         <div id="sources" class="source-grid"></div>
@@ -146,10 +146,11 @@ dialog::backdrop{background:#040710c9}dialog form{display:grid;gap:10px}
 
 const el = id => document.getElementById(id);
 const defaults = [
-  { id: 'torrentio', name: 'Torrentio', host: /^torrentio(?:[.-]|$)/i },
-  { id: 'comet', name: 'Comet', host: /^comet(?:[.-]|$)/i },
-  { id: 'aiostreams', name: 'AIOStreams/Meteor', host: /^(?:aiostreams|meteor)(?:[.-]|$)/i },
-  { id: 'fenixflix', name: 'FenixFlix', host: /^fenixflix(?:[.-]|$)/i }
+  { id: 'torrentio', name: 'Torrentio', host: /^torrentio(?:[.-]|$)/i, placeholder: 'https://torrentio.strem.fun/…/manifest.json' },
+  { id: 'comet', name: 'Comet', host: /^comet(?:[.-]|$)/i, placeholder: 'https://comet.elfhosted.com/…/manifest.json' },
+  { id: 'aiostreams', name: 'AIOStreams/Meteor', host: /^(?:aiostreams|meteor)(?:[.-]|$)/i, placeholder: 'https://meteorfortheweebs.midnightignite.me/…/manifest.json' },
+  { id: 'fenixflix', name: 'FenixFlix', host: /^fenixflix(?:[.-]|$)/i, defaultUrl: 'https://fenixflix.fenixhub.online/qualities=4k,1080p,720p,sd%7Caudio=dublado,legendado%7Ccatalogs=none/manifest.json' },
+  { id: 'froststream', name: 'FrostStream', host: /^froststream(?:[.-]|$)/i, placeholder: 'https://froststream.cloutteam.com/usr_…/manifest.json' }
 ];
 const storageKey = 'meustreammux:configure:v1';
 const sourceStates = new WeakMap();
@@ -181,7 +182,7 @@ function manifestURL(value) {
   return url.href;
 }
 function canonicalSources(data) {
-  const prepared = defaults.map(({ id, name }) => ({ id, name, enabled: true, url: '' }));
+  const prepared = defaults.map(({ id, name, defaultUrl }) => ({ id, name, enabled: true, url: defaultUrl || '' }));
   if (Array.isArray(data.sources)) {
     const extras = data.sources.filter(row => !defaults.some(base => base.id === row.id));
     return prepared.map(row => ({
@@ -274,7 +275,7 @@ function renderSources() {
     url.id = id;
     url.type = 'url';
     url.value = row.url;
-    url.placeholder = 'https://…/manifest.json';
+    url.placeholder = (defaults.find(item => item.id === row.id)?.placeholder) || 'https://…/manifest.json';
     url.spellcheck = false;
     url.autocomplete = 'off';
     url.setAttribute('aria-label', 'URL do manifesto · ' + (row.name || index + 1));

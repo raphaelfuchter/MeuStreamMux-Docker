@@ -120,11 +120,19 @@ docker run -d \
 
 ### Opção 3: Atrás de proxy reverso HTTPS (Caddy / Traefik / Nginx)
 
-Para expor via domínio HTTPS (ex.: `https://mux.seudominio.com`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e aponte o proxy reverso para a porta `7000`:
+Para expor via domínio HTTPS (ex.: `https://mux.seudominio.com`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e **restrinja as rotas de administração** (`/`, `/configure`, `/api/*`, `/play-latest.m3u8`) à sua rede local ou autenticação SSO:
 
 ```caddyfile
 mux.seudominio.com {
-    reverse_proxy 127.0.0.1:7000
+    @admin path / /configure /api/* /play-latest.m3u8
+    @external not remote_ip 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 127.0.0.0/8
+    handle @admin {
+        respond @external "Forbidden" 403
+        reverse_proxy 127.0.0.1:7000
+    }
+    handle {
+        reverse_proxy 127.0.0.1:7000
+    }
 }
 ```
 
@@ -138,8 +146,8 @@ mux.seudominio.com {
    ```
 2. Na aba **Fontes e Pareamento**, adicione pelo menos uma fonte de vídeo e uma de áudio PT-BR:
    - **TorBox via Torrentio:** clique em **Atalho TorBox (Torrentio)** e cole sua API Key obtida em [torbox.app/settings](https://torbox.app/settings?section=account).
-   - **TorBox / outros Debrids via AIOStreams ou Comet:** configure sua chave Debrid no AIOStreams/Comet e cole a URL do `manifest.json` gerada.
-   - **Áudio PT-BR:** adicione fontes dubladas compatíveis (como FenixFlix) ou informe sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
+   - **TorBox / outros Debrids via Comet, Meteor ou AIOStreams:** configure sua chave Debrid no addon desejado e cole a URL do `manifest.json` gerada.
+   - **Áudio PT-BR:** o **FenixFlix** já vem pré-preenchido por padrão (sem tokens pessoais); você também pode adicionar seu link do **FrostStream**, **Brasil RD** ou informar sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
 3. Clique em **Testar fontes ativas** e depois em **Salvar Configurações**.
 4. Vá até a aba **Links e VLC**, clique em **Copiar Link de Rede**:
    ```text
