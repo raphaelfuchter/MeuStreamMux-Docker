@@ -167,7 +167,7 @@ try {
   const entries = JSON.parse(await readFile(probeCachePath, 'utf8'));
   if (!Array.isArray(entries)) throw new Error('cache inválido');
   for (const [key, item] of entries.slice(-probeCacheLimit)) {
-    if (/^[a-f0-9]{64}$/.test(key) && Number.isFinite(item?.expires) &&
+    if (/^[a-f0-9]{64}$/.test(key) && item?.v === 2 && Number.isFinite(item?.expires) &&
         Number.isFinite(item?.duration) && item.duration > 0 && Array.isArray(item.tracks)) probeCache.set(key, item);
   }
   if (pruneProbeCache() || entries.length !== probeCache.size) scheduleProbeCacheWrite();
@@ -233,13 +233,13 @@ function syncCacheKey(pair) {
 }
 
 function retainProbeTracks(tracks) {
-  return tracks.filter(track => ['audio', 'video'].includes(track.codec_type)).map(track => {
+  return tracks.filter(track => ['audio', 'video', 'subtitle'].includes(track.codec_type)).map(track => {
     const { index, codec_type, codec_name, profile, width, height, duration, color_transfer, avg_frame_rate,
       r_frame_rate, channels, channel_layout, sample_rate, tags, disposition, side_data_list } = track;
     return { index, codec_type, codec_name, profile, width, height, duration, color_transfer, avg_frame_rate,
       r_frame_rate, channels, channel_layout, sample_rate,
       tags: { language: tags?.language, title: tags?.title?.slice(0, 256), DURATION: tags?.DURATION, duration: tags?.duration },
-      disposition: { attached_pic: disposition?.attached_pic, comment: disposition?.comment, default: disposition?.default },
+      disposition: { attached_pic: disposition?.attached_pic, comment: disposition?.comment, default: disposition?.default, forced: disposition?.forced },
       side_data_list: side_data_list?.map(item => ({ side_data_type: item.side_data_type })) };
   });
 }
@@ -464,7 +464,7 @@ async function inspectMedia(stream, signal) {
   signal?.throwIfAborted();
   const key = probeCacheKey(stream);
   const cached = probeCache.get(key);
-  if (cached?.expires > Date.now()) {
+  if (cached?.v === 2 && cached.expires > Date.now()) {
     const { duration, probedSize, httpSize, isPlaylist, tracks } = cached;
     return { ...stream, duration, size: probedSize || stream.size,
       displaySize: (isPlaylist ? 0 : probedSize || httpSize) || stream.size, tracks };
@@ -488,7 +488,7 @@ async function inspectMedia(stream, signal) {
     const tracks = retainProbeTracks(data.streams || []);
     if (generation === probeCacheGeneration && duration > 0 && Number.isFinite(duration) && tracks.length) {
       probeCache.delete(key);
-      probeCache.set(key, { expires: Date.now() + probeCacheTTL, duration,
+      probeCache.set(key, { v: 2, expires: Date.now() + probeCacheTTL, duration,
         probedSize, httpSize: media.httpSize, isPlaylist, tracks });
       if (probeCache.size > probeCacheLimit) probeCache.delete(probeCache.keys().next().value);
       scheduleProbeCacheWrite();
@@ -1129,7 +1129,7 @@ const syncEnvelopeBin = 20; // 100 Hz (10 ms)
 function normalizedAudioLang(track) {
   const tag = String(track.tags?.language || '').toLowerCase().trim();
   const title = String(track.tags?.title || '').toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
-  if (/^(?:por|pt|pt-br|pt-pt|portuguese)$/.test(tag) || /portugu|brazil|brasil/.test(title)) return 'pt';
+  if (/^(?:por|pob|pb|pt|pt-br|pt-pt|portuguese)$/.test(tag) || /portugu|brazil|brasil/.test(title)) return 'pt';
   if (/^(?:eng|en|en-us|en-gb)$/.test(tag) || /\b(?:english|ingles|vo)\b/.test(title)) return 'en';
   if (/^(?:spa|es|es-419|es-es)$/.test(tag) || /\b(?:spanish|espanol|castellano)\b/.test(title)) return 'es';
   if (/^(?:fre|fra|fr)$/.test(tag) || /\b(?:french|francais|frances|vfi|vf2|vff)\b/.test(title)) return 'fr';
@@ -1447,16 +1447,17 @@ function secondaryVideoAudioTracks(pair) {
     .slice(0, 6);
 }
 
+const langDisplayNames = {
+  pt: 'Português', en: 'Inglês', es: 'Espanhol', fr: 'Francês', de: 'Alemão',
+  it: 'Italiano', ja: 'Japonês', ru: 'Russo', ko: 'Coreano', zh: 'Chinês'
+};
+
 function audioTrackCatalog(pair) {
   const seen = new Map();
-  const names = {
-    pt: 'Português', en: 'Inglês', es: 'Espanhol', fr: 'Francês', de: 'Alemão',
-    it: 'Italiano', ja: 'Japonês', ru: 'Russo', ko: 'Coreano', zh: 'Chinês'
-  };
   const makeEntry = (track, index, channels, isDefault) => {
     const lang = normalizedAudioLang(track) || (isDefault ? 'pt' : 'und');
     const cleanTitle = track.tags?.title ? track.tags.title.replace(/["\r\n]/g, ' ').trim().slice(0, 32) : '';
-    const base = isDefault ? 'Português' : (names[lang] || cleanTitle || (lang !== 'und' ? lang.toUpperCase() : 'Original'));
+    const base = isDefault ? 'Português' : (langDisplayNames[lang] || cleanTitle || (lang !== 'und' ? lang.toUpperCase() : 'Original'));
     const chLabel = channels >= 6 ? ' (5.1)' : channels === 2 ? ' (2.0)' : channels === 1 ? ' (1.0)' : '';
     let label = base + chLabel;
     if (seen.has(label)) {
@@ -1479,6 +1480,97 @@ function audioTrackCatalog(pair) {
   return [primary, ...extras];
 }
 
+function isTextSubtitle(track) {
+  if (track.codec_type !== 'subtitle' || track.disposition?.comment) return false;
+  const title = String(track.tags?.title || '').toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+  if (/commentary|comentario|audiodescri/.test(title)) return false;
+  return ['subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text', 'vtt'].includes(String(track.codec_name || '').toLowerCase());
+}
+
+function subtitleTracks(pair) {
+  const preferOrder = ['pt', 'en', 'es', 'fr', 'ja', 'de', 'it', 'ko', 'zh', 'ru'];
+  const rankLang = track => {
+    const idx = preferOrder.indexOf(normalizedAudioLang(track));
+    return idx === -1 ? preferOrder.length : idx;
+  };
+  return (pair.video.source.tracks || [])
+    .filter(isTextSubtitle)
+    .sort((a, b) => rankLang(a) - rankLang(b) ||
+      Number(!!a.disposition?.forced) - Number(!!b.disposition?.forced) ||
+      a.index - b.index)
+    .slice(0, 8);
+}
+
+function subtitleCatalog(pair) {
+  const seen = new Map();
+  return subtitleTracks(pair).map((track, idx) => {
+    const lang = normalizedAudioLang(track) || 'und';
+    const cleanTitle = track.tags?.title ? track.tags.title.replace(/["\r\n]/g, ' ').trim().slice(0, 32) : '';
+    const forced = !!track.disposition?.forced;
+    const base = langDisplayNames[lang] || cleanTitle || (lang !== 'und' ? lang.toUpperCase() : 'Legenda');
+    let label = base + (forced ? ' (Forçada)' : '');
+    if (seen.has(label)) {
+      const n = seen.get(label) + 1;
+      seen.set(label, n);
+      label += ' #' + n;
+    } else {
+      seen.set(label, 1);
+    }
+    return { streamKey: 's' + idx, label, lang, forced, sourceTrack: track };
+  });
+}
+
+function parseVttTime(value) {
+  const match = /^(?:(\d+):)?(\d{1,2}):(\d{2}[.,]\d{3})$/.exec(String(value || '').trim());
+  if (!match) return NaN;
+  const hours = Number(match[1] || 0);
+  const mins = Number(match[2]);
+  const secs = Number(match[3].replace(',', '.'));
+  return hours * 3600 + mins * 60 + secs;
+}
+
+function formatVttTime(seconds) {
+  const ms = Math.max(0, Math.round(seconds * 1000));
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  const s = ((ms % 60000) / 1000).toFixed(3).padStart(6, '0');
+  return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + s;
+}
+
+function parseWebVttCues(vttText) {
+  const cues = [];
+  const blocks = String(vttText || '').replace(/\r\n?/g, '\n').split(/\n{2,}/);
+  for (const block of blocks) {
+    const lines = block.split('\n').filter(line => line.length > 0);
+    if (!lines.length || /^(?:WEBVTT|NOTE|STYLE)\b/.test(lines[0])) continue;
+    const timingIdx = lines.findIndex(line => line.includes('-->'));
+    if (timingIdx === -1) continue;
+    const match = /^(\S+)\s+-->\s+(\S+)(?:\s+(.*))?$/.exec(lines[timingIdx].trim());
+    if (!match) continue;
+    const start = parseVttTime(match[1]);
+    const end = parseVttTime(match[2]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const body = lines.slice(timingIdx + 1).join('\n').trim();
+    if (!body) continue;
+    cues.push({ start, end, settings: match[3] || '', body });
+  }
+  return cues;
+}
+
+function sliceVttSegment(vttText, segIdx) {
+  const segStart = segIdx * vodSegmentSeconds;
+  const segEnd = (segIdx + 1) * vodSegmentSeconds;
+  const winStart = Math.max(0, segStart - 0.25);
+  const winEnd = segEnd + 0.25;
+  const lines = ['WEBVTT', 'X-TIMESTAMP-MAP=MPEGTS:126000,LOCAL:00:00:00.000', ''];
+  for (const cue of parseWebVttCues(vttText)) {
+    if (cue.end <= winStart || cue.start >= winEnd) continue;
+    lines.push(formatVttTime(cue.start) + ' --> ' + formatVttTime(cue.end) + (cue.settings ? ' ' + cue.settings : ''));
+    lines.push(cue.body, '');
+  }
+  return lines.join('\n');
+}
+
 async function splitSegment(rawPath, outDir, segIdx, totalAudio, signal) {
   const suffix = String(segIdx).padStart(6, '0') + '.ts';
   const vPath = join(outDir, 'v-' + suffix);
@@ -1497,12 +1589,13 @@ async function splitSegment(rawPath, outDir, segIdx, totalAudio, signal) {
     paths[k] = { path: p, size: (await stat(p)).size };
   }
   await rm(rawPath, { force: true }).catch(() => {});
-  return { paths };
+  return { paths, runDir: outDir };
 }
 
 function readyStreamFile(job, segIdx, streamKey) {
   const entry = job.readyFiles.get(segIdx);
   if (!entry) return null;
+  if (/^s\d+$/.test(streamKey)) return entry.runDir ? { runDir: entry.runDir } : null;
   if (entry.paths) return entry.paths[streamKey] || null;
   return streamKey === 'seg' ? entry : null;
 }
@@ -1626,11 +1719,28 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
     : offset > 0
       ? ['-output_ts_offset', offset.toFixed(3)]
       : ['-avoid_negative_ts', 'make_zero'];
-  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d, ajuste %s%s s%s)',
+  const subArgs = [];
+  let subCount = 0;
+  if (job.subtitleCatalog.length && !job.subtitlesDisabled) {
+    const subTsArgs = !useCopyTsSeek && offset > 0 ? ['-output_ts_offset', offset.toFixed(3)] : [];
+    const pairSubs = subtitleTracks(combination);
+    job.subtitleCatalog.forEach((entry, idx) => {
+      const matched = combination === job.pairs[0]
+        ? entry.sourceTrack
+        : pairSubs.find(t => normalizedAudioLang(t) === entry.lang && !!t.disposition?.forced === entry.forced) ||
+          pairSubs.find(t => normalizedAudioLang(t) === entry.lang);
+      if (!matched) return;
+      subCount++;
+      subArgs.push('-map', '0:' + matched.index, '-c:s', 'webvtt', ...subTsArgs,
+        '-flush_packets', '1', '-f', 'webvtt', join(runDir, 'sub-' + idx + '.vtt'));
+    });
+  }
+  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d, ajuste %s%s s%s%s)',
     job.type, job.id, worker.id, attemptId + 1,
     sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2), startSeg,
     adjustment > 0 ? '+' : '', adjustment.toFixed(3),
-    multiAudio ? ', ' + job.audioCatalog.length + ' faixas' : '');
+    multiAudio ? ', ' + job.audioCatalog.length + ' faixas' : '',
+    subCount ? ', ' + subCount + ' legendas' : '');
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin',
     ...inputs,
     '-map', '0:' + video.track.index, '-map', ptMap, ...secondaryMaps,
@@ -1638,7 +1748,8 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
     ...tsArgs, '-max_muxing_queue_size', '1024', '-shortest', '-f', 'hls',
     '-hls_time', String(vodSegmentSeconds), '-start_number', String(startSeg),
     '-hls_list_size', '0', '-hls_segment_type', 'mpegts', '-hls_flags', 'temp_file',
-    '-hls_segment_filename', join(runDir, multiAudio ? 'raw-%06d.ts' : 'seg-%06d.ts'), list],
+    '-hls_segment_filename', join(runDir, multiAudio ? 'raw-%06d.ts' : 'seg-%06d.ts'), list,
+    ...subArgs],
   { windowsHide: true, stdio: [localAudio ? 'pipe' : 'ignore', 'ignore', 'pipe'] });
   const audioPipe = new AbortController();
   const feedingAudio = localAudio ? pipeline(Readable.from(readGrowingAudio(localAudio, audioPipe.signal)),
@@ -1696,7 +1807,7 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
       const segIdx = Number(numStr);
       const stored = multiAudio
         ? await splitSegment(segPath, runDir, segIdx, job.audioCatalog.length, worker.controller.signal).catch(() => null)
-        : { path: segPath, size: details.size };
+        : { path: segPath, size: details.size, runDir };
       if (!stored) break;
       if (worker.controller.signal.aborted || job.cancelled) return;
       imported++;
@@ -1757,9 +1868,15 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
     }
     const eofReached = exitCode === 0 && !worker.controller.signal.aborted;
     if (!eofReached && !worker.controller.signal.aborted && !job.cancelled && produced === 0) {
-      const reason = /connection reset|timed out|end of file|I\/O error|broken pipe|invalid data/i.exec(stderrTail)?.[0];
-      console.warn('[play] mux %s/%s worker=%d: 0 segs; saída %s; %s',
-        job.type, job.id, worker.id, exitCode, stalled ? 'sem progresso' : reason || 'falha no stream');
+      if (subCount > 0 && !job.subtitlesDisabled &&
+          /Error decoding subtitles|sub_charenc|Invalid UTF-8 in decoded subtitles|webvtt/i.test(stderrTail)) {
+        job.subtitlesDisabled = true;
+        console.warn('[play] legenda incompatível em %s/%s, tentando sem legendas', job.type, job.id);
+      } else {
+        const reason = /connection reset|timed out|end of file|I\/O error|broken pipe|invalid data/i.exec(stderrTail)?.[0];
+        console.warn('[play] mux %s/%s worker=%d: 0 segs; saída %s; %s',
+          job.type, job.id, worker.id, exitCode, stalled ? 'sem progresso' : reason || 'falha no stream');
+      }
     }
     return { ok: eofReached, produced, eofReached };
   } finally {
@@ -1804,7 +1921,10 @@ function newJob(identity, pairs = []) {
     pairs: selectFallback(pairs),
     pairOffsets: new WeakMap(),
     audioCatalog: [],
+    subtitleCatalog: [],
     multiAudio: false,
+    hasMaster: false,
+    subtitlesDisabled: false,
     videoTrack: null,
     videoSource: null,
     activePairIndex: 0,
@@ -1846,7 +1966,9 @@ async function initJob(job) {
     job.videoTrack = pair.video.track;
     job.videoSource = pair.video.source;
     job.audioCatalog = audioTrackCatalog(pair);
+    job.subtitleCatalog = subtitleCatalog(pair);
     job.multiAudio = job.audioCatalog.length > 1;
+    job.hasMaster = job.multiAudio || job.subtitleCatalog.length > 0;
     const whole = Math.floor(job.duration / vodSegmentSeconds);
     const tail = job.duration - whole * vodSegmentSeconds;
     job.totalSegments = Math.max(1, whole + (tail >= 1 ? 1 : 0));
@@ -1866,12 +1988,21 @@ function buildMasterPlaylist(job) {
     '#EXT-X-VERSION:3',
     '#EXT-X-INDEPENDENT-SEGMENTS'
   ];
-  for (const track of job.audioCatalog) {
-    const def = track.isDefault ? 'YES' : 'NO';
+  if (job.multiAudio) {
+    for (const track of job.audioCatalog) {
+      const def = track.isDefault ? 'YES' : 'NO';
+      lines.push(
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="' + track.label +
+        '",LANGUAGE="' + track.lang + '",DEFAULT=' + def + ',AUTOSELECT=' + def +
+        ',CHANNELS="' + track.channels + '",URI="' + track.streamKey + '.m3u8"'
+      );
+    }
+  }
+  for (const sub of job.subtitleCatalog) {
     lines.push(
-      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="' + track.label +
-      '",LANGUAGE="' + track.lang + '",DEFAULT=' + def + ',AUTOSELECT=' + def +
-      ',CHANNELS="' + track.channels + '",URI="' + track.streamKey + '.m3u8"'
+      '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="' + sub.label +
+      '",LANGUAGE="' + sub.lang + '",DEFAULT=NO,AUTOSELECT=NO,FORCED=' + (sub.forced ? 'YES' : 'NO') +
+      ',URI="' + sub.streamKey + '.m3u8"'
     );
   }
   const bytes = job.videoSource?.size || job.videoSource?.displaySize || 0;
@@ -1879,7 +2010,9 @@ function buildMasterPlaylist(job) {
   const bw = bytes > 0 && job.duration > 0 ? Math.max(1000000, Math.round((bytes * 8) / job.duration)) : fallbackBw;
   const resAttr = job.videoTrack?.width && job.videoTrack?.height
     ? ',RESOLUTION=' + job.videoTrack.width + 'x' + job.videoTrack.height : '';
-  lines.push('#EXT-X-STREAM-INF:BANDWIDTH=' + bw + resAttr + ',AUDIO="aud"', 'v.m3u8', '');
+  const audAttr = job.multiAudio ? ',AUDIO="aud"' : '';
+  const subAttr = job.subtitleCatalog.length ? ',SUBTITLES="subs"' : '';
+  lines.push('#EXT-X-STREAM-INF:BANDWIDTH=' + bw + resAttr + audAttr + subAttr, job.multiAudio ? 'v.m3u8' : 'seg.m3u8', '');
   return lines.join('\n');
 }
 
@@ -1891,12 +2024,13 @@ function buildVodPlaylist(job, prefix = 'seg') {
     '#EXT-X-MEDIA-SEQUENCE:0',
     '#EXT-X-PLAYLIST-TYPE:VOD'
   ];
+  const ext = /^s\d+$/.test(prefix) ? '.vtt' : '.ts';
   for (let i = 0; i < job.totalSegments; i++) {
     const remaining = job.duration - i * vodSegmentSeconds;
     const segDur = i === job.totalSegments - 1
       ? Math.max(0.5, remaining)
       : vodSegmentSeconds;
-    lines.push('#EXTINF:' + segDur.toFixed(3) + ',', prefix + '-' + String(i).padStart(6, '0') + '.ts');
+    lines.push('#EXTINF:' + segDur.toFixed(3) + ',', prefix + '-' + String(i).padStart(6, '0') + ext);
   }
   lines.push('#EXT-X-ENDLIST', '');
   return lines.join('\n');
@@ -2003,7 +2137,8 @@ async function ensureSegment(job, targetSeg, req, res, streamKey = 'seg') {
   }
   let worker = job.activeWorker;
   const workerCovers = worker && !worker.ended &&
-    targetSeg >= worker.nextExpectedSeg && targetSeg <= worker.endSeg + 6;
+    targetSeg >= worker.nextExpectedSeg &&
+    targetSeg <= worker.endSeg + (/^s\d+$/.test(streamKey) ? 12 : 6);
   if (workerCovers) {
     if (worker.paused) resumeWorker(worker);
   } else {
@@ -2380,7 +2515,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, response);
     }
 
-    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|(v|a\d{1,2})\.m3u8|(seg|v|a\d{1,2})-(\d{1,6})\.ts)$/.exec(path);
+    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|(seg|v|a\d{1,2}|s\d{1,2})\.m3u8|(seg|v|a\d{1,2})-(\d{1,6})\.ts|(s\d{1,2})-(\d{1,6})\.vtt)$/.exec(path);
     const identity = hls && playbackIdentity(hls[1]);
     if (!identity) return json(res, 404, {});
     let job = playback.get(hls[1]);
@@ -2419,7 +2554,7 @@ const server = http.createServer(async (req, res) => {
         launchWorker(job, 0);
       }
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
-      return res.end(job.multiAudio ? buildMasterPlaylist(job) : buildVodPlaylist(job, 'seg'));
+      return res.end(job.hasMaster ? buildMasterPlaylist(job) : buildVodPlaylist(job, 'seg'));
     }
     if (!job) {
       if (playback.size >= maxPlaybackSessions) return json(res, 503, {});
@@ -2430,8 +2565,9 @@ const server = http.createServer(async (req, res) => {
     job.touched = Date.now();
     if (!(await (job.initPromise ||= initJob(job)))) return json(res, 404, {});
     if (subPlaylist) {
-      const validSub = job.multiAudio &&
-        (subPlaylist === 'v' || job.audioCatalog.some(track => track.streamKey === subPlaylist));
+      const validSub = (subPlaylist === 'seg' && !job.multiAudio && job.subtitleCatalog.length > 0) ||
+        (job.multiAudio && (subPlaylist === 'v' || job.audioCatalog.some(track => track.streamKey === subPlaylist))) ||
+        job.subtitleCatalog.some(track => track.streamKey === subPlaylist);
       if (!validSub) return json(res, 404, {});
       if (req.method === 'HEAD') {
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
@@ -2443,20 +2579,27 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
       return res.end(buildVodPlaylist(job, subPlaylist));
     }
-    const streamKey = hls[4];
-    const segIdx = Number(hls[5]);
-    const validStream = job.multiAudio
-      ? (streamKey === 'v' || job.audioCatalog.some(track => track.streamKey === streamKey))
-      : streamKey === 'seg';
+    const isVtt = !!hls[6];
+    const streamKey = isVtt ? hls[6] : hls[4];
+    const segIdx = Number(isVtt ? hls[7] : hls[5]);
+    const validStream = isVtt
+      ? job.subtitleCatalog.some(track => track.streamKey === streamKey)
+      : (job.multiAudio
+        ? (streamKey === 'v' || job.audioCatalog.some(track => track.streamKey === streamKey))
+        : streamKey === 'seg');
     if (!validStream || segIdx < 0 || segIdx >= job.totalSegments) {
       return json(res, 404, {});
     }
-    if (streamKey === 'seg' || streamKey === 'v' || !job.activeWorker ||
+    if (isVtt) {
+      if (!job.activeWorker || segIdx < job.activeWorker.startSeg || segIdx > job.activeWorker.endSeg + 12) {
+        job.lastRequestedSeg = segIdx;
+      }
+    } else if (streamKey === 'seg' || streamKey === 'v' || !job.activeWorker ||
         segIdx < job.activeWorker.startSeg || segIdx > job.activeWorker.endSeg + 1) {
       job.lastRequestedSeg = segIdx;
     }
     if (req.method === 'HEAD') {
-      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': isVtt ? 'text/vtt; charset=utf-8' : 'video/mp2t', 'Cache-Control': 'no-store' });
       return res.end();
     }
     const readySeg = await ensureSegment(job, segIdx, req, res, streamKey);
@@ -2464,6 +2607,13 @@ const server = http.createServer(async (req, res) => {
     if (!readySeg) {
       return json(res, !job.hasActiveSlot && activeJobs >= maxActiveJobs ? 503 : 502,
         { error: 'Falha ao gerar o segmento solicitado.' });
+    }
+    if (isVtt) {
+      const subIdx = Number(streamKey.slice(1));
+      const rawVtt = await readFile(join(readySeg.runDir, 'sub-' + subIdx + '.vtt'), 'utf8').catch(() => '');
+      const vttBody = sliceVttSegment(rawVtt, segIdx);
+      res.writeHead(200, { 'Content-Type': 'text/vtt; charset=utf-8', 'Content-Length': Buffer.byteLength(vttBody), 'Cache-Control': 'no-store' });
+      return res.end(vttBody);
     }
     const details = await stat(readySeg.path).catch(() => null);
     if (!details?.isFile()) return json(res, 404, {});
