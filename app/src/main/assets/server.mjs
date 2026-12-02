@@ -1404,7 +1404,7 @@ async function* readGrowingAudio(capture, signal) {
   }
 }
 
-function muxAudioOptions(track, localAudio, relativeOffset, adjustment) {
+function muxAudioOptions(track, localAudio, relativeOffset, adjustment, outIdx = 0) {
   const filters = [];
   const trim = localAudio ? Math.max(0, relativeOffset - adjustment) : Math.max(0, -adjustment);
   const delay = localAudio ? Math.max(0, adjustment - relativeOffset) : Math.max(0, adjustment);
@@ -1415,9 +1415,96 @@ function muxAudioOptions(track, localAudio, relativeOffset, adjustment) {
   }
   const compatible = track.codec_name === 'aac' && track.profile === 'LC' &&
     track.channels === 2 && [44100, 48000].includes(Number(track.sample_rate));
-  if (!filters.length && compatible) return ['-c:a', 'copy'];
-  return [...(filters.length ? ['-af', filters.join(',')] : []),
-    '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000'];
+  if (!filters.length && compatible) return ['-c:a:' + outIdx, 'copy'];
+  return [...(filters.length ? ['-filter:a:' + outIdx, filters.join(',')] : []),
+    '-c:a:' + outIdx, 'aac', '-b:a:' + outIdx, '192k', '-ac:a:' + outIdx, '2', '-ar:a:' + outIdx, '48000'];
+}
+
+function secondaryAudioCompatible(track) {
+  const codec = String(track.codec_name || '').toLowerCase();
+  const rate = Number(track.sample_rate);
+  if (![44100, 48000].includes(rate)) return false;
+  return (codec === 'aac' && track.profile === 'LC') || ['ac3', 'eac3'].includes(codec);
+}
+
+function secondaryAudioOptions(track, outIdx) {
+  if (secondaryAudioCompatible(track)) return ['-c:a:' + outIdx, 'copy'];
+  const ch = track.channels >= 6 ? 6 : 2;
+  return ['-c:a:' + outIdx, 'aac', '-b:a:' + outIdx, ch > 2 ? '384k' : '192k',
+    '-ac:a:' + outIdx, String(ch), '-ar:a:' + outIdx, '48000'];
+}
+
+function secondaryVideoAudioTracks(pair) {
+  const sameInput = pair.video.source === pair.audio.source;
+  const preferOrder = ['en', 'es', 'fr', 'ja', 'de', 'it', 'ko', 'zh', 'ru'];
+  const rankLang = track => {
+    const idx = preferOrder.indexOf(normalizedAudioLang(track));
+    return idx === -1 ? preferOrder.length : idx;
+  };
+  return (pair.video.source.tracks || [])
+    .filter(track => isUsableReferenceTrack(track) && !(sameInput && track.index === pair.audio.track.index))
+    .sort((a, b) => rankLang(a) - rankLang(b) || (b.channels || 0) - (a.channels || 0) || a.index - b.index)
+    .slice(0, 6);
+}
+
+function audioTrackCatalog(pair) {
+  const seen = new Map();
+  const names = {
+    pt: 'Português', en: 'Inglês', es: 'Espanhol', fr: 'Francês', de: 'Alemão',
+    it: 'Italiano', ja: 'Japonês', ru: 'Russo', ko: 'Coreano', zh: 'Chinês'
+  };
+  const makeEntry = (track, index, channels, isDefault) => {
+    const lang = normalizedAudioLang(track) || (isDefault ? 'pt' : 'und');
+    const cleanTitle = track.tags?.title ? track.tags.title.replace(/["\r\n]/g, ' ').trim().slice(0, 32) : '';
+    const base = isDefault ? 'Português' : (names[lang] || cleanTitle || (lang !== 'und' ? lang.toUpperCase() : 'Original'));
+    const chLabel = channels >= 6 ? ' (5.1)' : channels === 2 ? ' (2.0)' : channels === 1 ? ' (1.0)' : '';
+    let label = base + chLabel;
+    if (seen.has(label)) {
+      const n = seen.get(label) + 1;
+      seen.set(label, n);
+      label += ' #' + n;
+    } else {
+      seen.set(label, 1);
+    }
+    return { streamKey: 'a' + index, label, lang, channels, isDefault, sourceTrack: track };
+  };
+  const ptTrack = pair.audio.track;
+  const ptCompatible = ptTrack.codec_name === 'aac' && ptTrack.profile === 'LC' &&
+    ptTrack.channels === 2 && [44100, 48000].includes(Number(ptTrack.sample_rate));
+  const primary = makeEntry(ptTrack, 0, ptCompatible ? (ptTrack.channels || 2) : 2, true);
+  const extras = secondaryVideoAudioTracks(pair).map((track, idx) => {
+    const ch = secondaryAudioCompatible(track) ? (track.channels || 2) : (track.channels >= 6 ? 6 : 2);
+    return makeEntry(track, idx + 1, ch, false);
+  });
+  return [primary, ...extras];
+}
+
+async function splitSegment(rawPath, outDir, segIdx, totalAudio, signal) {
+  const suffix = String(segIdx).padStart(6, '0') + '.ts';
+  const vPath = join(outDir, 'v-' + suffix);
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-copyts', '-i', rawPath,
+    '-map', '0:0', '-c:v', 'copy', '-f', 'mpegts', '-mpegts_copyts', '1', vPath];
+  const outputs = [['v', vPath]];
+  for (let i = 0; i < totalAudio; i++) {
+    const aKey = 'a' + i;
+    const aPath = join(outDir, aKey + '-' + suffix);
+    args.push('-map', '0:' + (i + 1), '-c:a', 'copy', '-f', 'mpegts', '-mpegts_copyts', '1', aPath);
+    outputs.push([aKey, aPath]);
+  }
+  await exec(ffmpeg, args, { signal, timeout: 15000, windowsHide: true });
+  const paths = {};
+  for (const [k, p] of outputs) {
+    paths[k] = { path: p, size: (await stat(p)).size };
+  }
+  await rm(rawPath, { force: true }).catch(() => {});
+  return { paths };
+}
+
+function readyStreamFile(job, segIdx, streamKey) {
+  const entry = job.readyFiles.get(segIdx);
+  if (!entry) return null;
+  if (entry.paths) return entry.paths[streamKey] || null;
+  return streamKey === 'seg' ? entry : null;
 }
 
 function wakeJobWaiters(job) {
@@ -1457,7 +1544,11 @@ function pruneReadyFiles(job) {
   for (const [idx, info] of victims) {
     if (job.readyFiles.size <= vodRetainWindow) break;
     job.readyFiles.delete(idx);
-    rm(info.path, { force: true }).catch(() => {});
+    if (info.paths) {
+      for (const item of Object.values(info.paths)) rm(item.path, { force: true }).catch(() => {});
+    } else if (info.path) {
+      rm(info.path, { force: true }).catch(() => {});
+    }
   }
 }
 
@@ -1507,25 +1598,47 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
   const list = join(runDir, 'run.m3u8');
   const relativeAudioOffset = !useCopyTsSeek && localAudio ? Math.max(0, offset - localAudio.startOffset) : 0;
   const audioArgs = useCopyTsSeek
-    ? muxAudioOptions(audio.track, true, 0, 0)
-    : muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, adjustment);
+    ? muxAudioOptions(audio.track, true, 0, 0, 0)
+    : muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, adjustment, 0);
+  const ptMap = sameInput ? '0:' + audio.track.index : '1:a:0';
+  const multiAudio = !!job.multiAudio;
+  const secondaryMaps = [];
+  const secondaryOpts = [];
+  if (multiAudio) {
+    const pairExtras = secondaryVideoAudioTracks(combination);
+    job.audioCatalog.slice(1).forEach((entry, idx) => {
+      const matched = combination === job.pairs[0]
+        ? entry.sourceTrack
+        : pairExtras.find(t => normalizedAudioLang(t) === entry.lang) || pairExtras[idx];
+      if (matched) {
+        secondaryMaps.push('-map', '0:' + matched.index);
+        secondaryOpts.push(...secondaryAudioOptions(matched, idx + 1));
+      } else {
+        secondaryMaps.push('-map', ptMap);
+        secondaryOpts.push(...(useCopyTsSeek
+          ? muxAudioOptions(audio.track, true, 0, 0, idx + 1)
+          : muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, adjustment, idx + 1)));
+      }
+    });
+  }
   const tsArgs = useCopyTsSeek
     ? []
     : offset > 0
       ? ['-output_ts_offset', offset.toFixed(3)]
       : ['-avoid_negative_ts', 'make_zero'];
-  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d, ajuste %s%s s)',
+  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d, ajuste %s%s s%s)',
     job.type, job.id, worker.id, attemptId + 1,
     sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2), startSeg,
-    adjustment > 0 ? '+' : '', adjustment.toFixed(3));
+    adjustment > 0 ? '+' : '', adjustment.toFixed(3),
+    multiAudio ? ', ' + job.audioCatalog.length + ' faixas' : '');
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin',
     ...inputs,
-    '-map', '0:' + video.track.index, '-map', sameInput ? '0:' + audio.track.index : '1:a:0',
-    '-c:v', 'copy', ...audioArgs,
+    '-map', '0:' + video.track.index, '-map', ptMap, ...secondaryMaps,
+    '-c:v', 'copy', ...audioArgs, ...secondaryOpts,
     ...tsArgs, '-max_muxing_queue_size', '1024', '-shortest', '-f', 'hls',
     '-hls_time', String(vodSegmentSeconds), '-start_number', String(startSeg),
     '-hls_list_size', '0', '-hls_segment_type', 'mpegts', '-hls_flags', 'temp_file',
-    '-hls_segment_filename', join(runDir, 'seg-%06d.ts'), list],
+    '-hls_segment_filename', join(runDir, multiAudio ? 'raw-%06d.ts' : 'seg-%06d.ts'), list],
   { windowsHide: true, stdio: [localAudio ? 'pipe' : 'ignore', 'ignore', 'pipe'] });
   const audioPipe = new AbortController();
   const feedingAudio = localAudio ? pipeline(Readable.from(readGrowingAudio(localAudio, audioPipe.signal)),
@@ -1570,7 +1683,10 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
     if (stamp === playlistStamp) return;
     const playlist = await readFile(list, 'utf8').catch(() => '');
     if (!playlist) return;
-    const entries = [...playlist.matchAll(/#EXTINF:([\d.]+),[^\r\n]*\r?\n(seg-(\d+)\.ts)/g)];
+    const segPattern = multiAudio
+      ? /#EXTINF:([\d.]+),[^\r\n]*\r?\n(raw-(\d+)\.ts)/g
+      : /#EXTINF:([\d.]+),[^\r\n]*\r?\n(seg-(\d+)\.ts)/g;
+    const entries = [...playlist.matchAll(segPattern)];
     for (const [, seconds, file, numStr] of entries.slice(imported)) {
       const duration = Number(seconds);
       if (duration <= 0) { imported++; continue; }
@@ -1578,10 +1694,15 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
       const details = await stat(segPath).catch(() => null);
       if (!details?.isFile() || details.size === 0) break;
       const segIdx = Number(numStr);
+      const stored = multiAudio
+        ? await splitSegment(segPath, runDir, segIdx, job.audioCatalog.length, worker.controller.signal).catch(() => null)
+        : { path: segPath, size: details.size };
+      if (!stored) break;
+      if (worker.controller.signal.aborted || job.cancelled) return;
       imported++;
       produced++;
       lastProgress = Date.now();
-      job.readyFiles.set(segIdx, { path: segPath, size: details.size });
+      job.readyFiles.set(segIdx, stored);
       worker.endSeg = Math.max(worker.endSeg, segIdx);
       worker.nextExpectedSeg = worker.endSeg + 1;
       pruneReadyFiles(job);
@@ -1682,6 +1803,10 @@ function newJob(identity, pairs = []) {
     audioOffsetSeconds: config.audioOffsetSeconds || 0,
     pairs: selectFallback(pairs),
     pairOffsets: new WeakMap(),
+    audioCatalog: [],
+    multiAudio: false,
+    videoTrack: null,
+    videoSource: null,
     activePairIndex: 0,
     duration: 0,
     totalSegments: 0,
@@ -1718,6 +1843,10 @@ async function initJob(job) {
       return false;
     }
     job.duration = pair.duration;
+    job.videoTrack = pair.video.track;
+    job.videoSource = pair.video.source;
+    job.audioCatalog = audioTrackCatalog(pair);
+    job.multiAudio = job.audioCatalog.length > 1;
     const whole = Math.floor(job.duration / vodSegmentSeconds);
     const tail = job.duration - whole * vodSegmentSeconds;
     job.totalSegments = Math.max(1, whole + (tail >= 1 ? 1 : 0));
@@ -1731,7 +1860,30 @@ async function initJob(job) {
   }
 }
 
-function buildVodPlaylist(job) {
+function buildMasterPlaylist(job) {
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:3',
+    '#EXT-X-INDEPENDENT-SEGMENTS'
+  ];
+  for (const track of job.audioCatalog) {
+    const def = track.isDefault ? 'YES' : 'NO';
+    lines.push(
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="' + track.label +
+      '",LANGUAGE="' + track.lang + '",DEFAULT=' + def + ',AUTOSELECT=' + def +
+      ',CHANNELS="' + track.channels + '",URI="' + track.streamKey + '.m3u8"'
+    );
+  }
+  const bytes = job.videoSource?.size || job.videoSource?.displaySize || 0;
+  const fallbackBw = videoTier(job.pairs[0].video) === 2160 ? 15000000 : 6000000;
+  const bw = bytes > 0 && job.duration > 0 ? Math.max(1000000, Math.round((bytes * 8) / job.duration)) : fallbackBw;
+  const resAttr = job.videoTrack?.width && job.videoTrack?.height
+    ? ',RESOLUTION=' + job.videoTrack.width + 'x' + job.videoTrack.height : '';
+  lines.push('#EXT-X-STREAM-INF:BANDWIDTH=' + bw + resAttr + ',AUDIO="aud"', 'v.m3u8', '');
+  return lines.join('\n');
+}
+
+function buildVodPlaylist(job, prefix = 'seg') {
   const lines = [
     '#EXTM3U',
     '#EXT-X-VERSION:3',
@@ -1744,7 +1896,7 @@ function buildVodPlaylist(job) {
     const segDur = i === job.totalSegments - 1
       ? Math.max(0.5, remaining)
       : vodSegmentSeconds;
-    lines.push('#EXTINF:' + segDur.toFixed(3) + ',', 'seg-' + String(i).padStart(6, '0') + '.ts');
+    lines.push('#EXTINF:' + segDur.toFixed(3) + ',', prefix + '-' + String(i).padStart(6, '0') + '.ts');
   }
   lines.push('#EXT-X-ENDLIST', '');
   return lines.join('\n');
@@ -1763,7 +1915,8 @@ function stopWorker(job, worker) {
     // Keep directories whose segments are still referenced in job.readyFiles; sweep handles stale ones on cleanup.
     let referenced = false;
     for (const info of job.readyFiles.values()) {
-      if (info.path.startsWith(dir + '/')) { referenced = true; break; }
+      const firstPath = info.path || (info.paths && Object.values(info.paths)[0]?.path);
+      if (firstPath && firstPath.startsWith(dir + '/')) { referenced = true; break; }
     }
     if (!referenced) rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -1841,8 +1994,8 @@ function launchWorker(job, startSeg) {
   return worker;
 }
 
-async function ensureSegment(job, targetSeg, req, res) {
-  const existing = job.readyFiles.get(targetSeg);
+async function ensureSegment(job, targetSeg, req, res, streamKey = 'seg') {
+  const existing = readyStreamFile(job, targetSeg, streamKey);
   if (existing) {
     const worker = job.activeWorker;
     if (worker?.paused && targetSeg >= worker.endSeg - vodResumeThreshold) resumeWorker(worker);
@@ -1859,10 +2012,10 @@ async function ensureSegment(job, targetSeg, req, res) {
   }
 
   const deadline = Date.now() + 35000;
-  while (!job.readyFiles.has(targetSeg) && !job.cancelled &&
+  while (!readyStreamFile(job, targetSeg, streamKey) && !job.cancelled &&
       !req.destroyed && !res.destroyed && Date.now() < deadline) {
     if (worker.eofReached && targetSeg === job.totalSegments - 1) {
-      return job.readyFiles.get(targetSeg - 1) || null;
+      return readyStreamFile(job, targetSeg - 1, streamKey);
     }
     if (worker.ended && job.activeWorker === worker) {
       if (worker.failed) return null;
@@ -1888,7 +2041,7 @@ async function ensureSegment(job, targetSeg, req, res) {
       timer = setTimeout(wake, 300);
     });
   }
-  return job.readyFiles.get(targetSeg) || null;
+  return readyStreamFile(job, targetSeg, streamKey);
 }
 
 function json(res, status, value) {
@@ -2227,11 +2380,12 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, response);
     }
 
-    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|seg-(\d{1,6})\.ts)$/.exec(path);
+    const hls = /^\/hls\/([\w.-]{1,395})\/(index\.m3u8|(v|a\d{1,2})\.m3u8|(seg|v|a\d{1,2})-(\d{1,6})\.ts)$/.exec(path);
     const identity = hls && playbackIdentity(hls[1]);
     if (!identity) return json(res, 404, {});
     let job = playback.get(hls[1]);
     const file = hls[2];
+    const subPlaylist = hls[3];
     if (file === 'index.m3u8') {
       if (!job && req.method === 'HEAD') {
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
@@ -2265,9 +2419,8 @@ const server = http.createServer(async (req, res) => {
         launchWorker(job, 0);
       }
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
-      return res.end(buildVodPlaylist(job));
+      return res.end(job.multiAudio ? buildMasterPlaylist(job) : buildVodPlaylist(job, 'seg'));
     }
-    const segIdx = Number(hls[3]);
     if (!job) {
       if (playback.size >= maxPlaybackSessions) return json(res, 503, {});
       job = newJob(identity);
@@ -2275,15 +2428,38 @@ const server = http.createServer(async (req, res) => {
       job.initPromise = initJob(job);
     }
     job.touched = Date.now();
-    if (!(await (job.initPromise ||= initJob(job))) || segIdx < 0 || segIdx >= job.totalSegments) {
+    if (!(await (job.initPromise ||= initJob(job)))) return json(res, 404, {});
+    if (subPlaylist) {
+      const validSub = job.multiAudio &&
+        (subPlaylist === 'v' || job.audioCatalog.some(track => track.streamKey === subPlaylist));
+      if (!validSub) return json(res, 404, {});
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+        return res.end();
+      }
+      if (!job.activeWorker && !job.readyFiles.size && activeJobs < maxActiveJobs) {
+        launchWorker(job, 0);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' });
+      return res.end(buildVodPlaylist(job, subPlaylist));
+    }
+    const streamKey = hls[4];
+    const segIdx = Number(hls[5]);
+    const validStream = job.multiAudio
+      ? (streamKey === 'v' || job.audioCatalog.some(track => track.streamKey === streamKey))
+      : streamKey === 'seg';
+    if (!validStream || segIdx < 0 || segIdx >= job.totalSegments) {
       return json(res, 404, {});
     }
-    job.lastRequestedSeg = segIdx;
+    if (streamKey === 'seg' || streamKey === 'v' || !job.activeWorker ||
+        segIdx < job.activeWorker.startSeg || segIdx > job.activeWorker.endSeg + 1) {
+      job.lastRequestedSeg = segIdx;
+    }
     if (req.method === 'HEAD') {
       res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
       return res.end();
     }
-    const readySeg = await ensureSegment(job, segIdx, req, res);
+    const readySeg = await ensureSegment(job, segIdx, req, res, streamKey);
     if (res.destroyed || req.destroyed) return;
     if (!readySeg) {
       return json(res, !job.hasActiveSlot && activeJobs >= maxActiveJobs ? 503 : 502,
