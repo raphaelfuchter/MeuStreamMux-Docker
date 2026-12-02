@@ -286,7 +286,7 @@ function ffHeaders(headers) {
 
 async function resolveMedia(source, signal) {
   let url = sourceURL(source.url);
-  const timeout = AbortSignal.timeout(url.pathname.includes('/resolve/') ? 18000 : 8000);
+  const timeout = AbortSignal.timeout(url.pathname.includes('/resolve/') ? 12000 : 4500);
   const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let headers = Object.fromEntries(Object.entries(source.headers).map(([key, value]) =>
     [key.toLowerCase(), value]));
@@ -853,8 +853,10 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
         budgetAvailable(stream, largeLimit));
       const available = direct.some(queue => queue.pending.some(stream => !stream.audioReserve) || !queue.loaded) ? direct : queues;
       const primary = queues.flatMap(queue => queue.pending.filter(stream => !stream.audioReserve));
-      const reserveAllowed = !primary.length && upstreamCount === queues.length &&
-        !rank(verified, settings.language).some(pair => [1080, 2160].includes(videoTier(pair.video)));
+      const hasVerifiedAudio = verified.some(source =>
+        source.tracks.some(track => track.codec_type === 'audio' && audioPriority(track, settings.language) >= 4));
+      const reserveAllowed = !hasVerifiedAudio || (!primary.length && upstreamCount === queues.length &&
+        !rank(verified, settings.language).some(pair => [1080, 2160].includes(videoTier(pair.video))));
       const candidates = queues.flatMap(queue => queue.pending
         .filter(stream => !isQuarantined(stream.url) && (stream.audioReserve ? reserveAllowed : (available.includes(queue) || stream.cachePriority || heavyVideo(stream) || heavyFullHD(stream))))
         .map(stream => ({ queue, stream })));
@@ -871,6 +873,7 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
         return;
       }
       const audio = readyCandidates.find(({ stream }) => stream.preferredAudio);
+      const reserveAudios = hasVerifiedAudio ? [] : readyCandidates.filter(({ stream }) => stream.audioReserve).slice(0, 2);
       const video = heavyCandidates.find(({ stream }) => stream !== audio?.stream) ||
         readyCandidates.find(({ stream }) => stream.preferredVideo && stream !== audio?.stream);
       const awaitingAudio = !audio && direct.some(queue => !queue.loaded && ['fenix', 'froststream', 'torrentio'].includes(queue.role));
@@ -881,7 +884,7 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
       const fastFullHD = drainingHeavy ? undefined : readyCandidates.find(({ stream }) =>
         stream.resolutionHint === 1080 && !isLarge(stream));
       const cachedAudio = readyCandidates.filter(({ stream }) => stream.preferredAudio && !stream.audioReserve);
-      const ordered = new Set([...cachedAudio, ...library, ...priority, audio, fastFullHD, direct4K, fullHD, video, ...heavyCandidates, ...readyCandidates]
+      const ordered = new Set([...cachedAudio, ...library, ...reserveAudios, ...priority, audio, fastFullHD, direct4K, fullHD, video, ...heavyCandidates, ...readyCandidates]
         .filter(Boolean));
       const batch = [];
       const slots = awaitingAudio || awaitingVideo ? 1 : probeBatchSize;
