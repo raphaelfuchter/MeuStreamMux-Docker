@@ -179,6 +179,59 @@ function probeCacheKey(stream) {
   return createHash('sha256').update(JSON.stringify([stream.url, Object.entries(stream.headers).sort()])).digest('hex');
 }
 
+const syncCachePath = join(dataDir, 'sync-cache.json');
+const syncCacheTTL = 7 * 24 * 60 * 60 * 1000;
+const syncCacheLimit = 1000;
+const syncCache = new Map();
+let syncCacheGeneration = 0;
+let syncCacheTimer;
+let syncCacheWrite = Promise.resolve();
+
+function pruneSyncCache() {
+  let changed = false;
+  for (const [key, item] of syncCache) {
+    if (item.expires > Date.now()) continue;
+    syncCache.delete(key);
+    changed = true;
+  }
+  return changed;
+}
+
+function flushSyncCache() {
+  clearTimeout(syncCacheTimer);
+  syncCacheTimer = undefined;
+  const write = syncCacheWrite.then(async () => {
+    const temporary = syncCachePath + '.' + process.pid + '.tmp';
+    await writeFile(temporary, JSON.stringify([...syncCache]), { mode: 0o600 });
+    await rename(temporary, syncCachePath);
+  });
+  syncCacheWrite = write.catch(error => console.warn('[sync] cache: %s', error.code || error.name));
+  return write;
+}
+
+function scheduleSyncCacheWrite() {
+  syncCacheTimer ??= setTimeout(() => flushSyncCache().catch(() => {}), 500).unref();
+}
+
+try {
+  if ((await stat(syncCachePath)).size > 4 * 1024 * 1024) throw new Error('cache muito grande');
+  const entries = JSON.parse(await readFile(syncCachePath, 'utf8'));
+  if (!Array.isArray(entries)) throw new Error('cache inválido');
+  for (const [key, item] of entries.slice(-syncCacheLimit)) {
+    if (/^[a-f0-9]{64}$/.test(key) && Number.isFinite(item?.expires) &&
+        Number.isFinite(item?.offset)) syncCache.set(key, item);
+  }
+  if (pruneSyncCache() || entries.length !== syncCache.size) scheduleSyncCacheWrite();
+} catch (error) {
+  if (error.code !== 'ENOENT') console.warn('[sync] cache ignorado: %s', error.code || error.message);
+}
+
+function syncCacheKey(pair) {
+  return createHash('sha256').update(JSON.stringify([
+    pair.video.source.url, pair.video.track.index, pair.audio.source.url, pair.audio.track.index
+  ])).digest('hex');
+}
+
 function retainProbeTracks(tracks) {
   return tracks.filter(track => ['audio', 'video'].includes(track.codec_type)).map(track => {
     const { index, codec_type, codec_name, profile, width, height, duration, color_transfer, avg_frame_rate,
@@ -1070,9 +1123,188 @@ const vodLookaheadSegments = 12;
 const vodResumeThreshold = 8;
 const vodRetainWindow = 40;
 
-async function prepareAudio(job, audio, startOffset = 0, workerSignal) {
+const syncSampleRate = 2000;
+const syncEnvelopeBin = 20; // 100 Hz (10 ms)
+
+function normalizedAudioLang(track) {
+  const tag = String(track.tags?.language || '').toLowerCase().trim();
+  const title = String(track.tags?.title || '').toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+  if (/^(?:por|pt|pt-br|pt-pt|portuguese)$/.test(tag) || /portugu|brazil|brasil/.test(title)) return 'pt';
+  if (/^(?:eng|en|en-us|en-gb)$/.test(tag) || /\b(?:english|ingles|vo)\b/.test(title)) return 'en';
+  if (/^(?:spa|es|es-419|es-es)$/.test(tag) || /\b(?:spanish|espanol|castellano)\b/.test(title)) return 'es';
+  if (/^(?:fre|fra|fr)$/.test(tag) || /\b(?:french|francais|frances|vfi|vf2|vff)\b/.test(title)) return 'fr';
+  if (/^(?:ger|deu|de)$/.test(tag) || /\b(?:german|deutsch|alemao)\b/.test(title)) return 'de';
+  if (/^(?:ita|it)$/.test(tag) || /\b(?:italian|italiano)\b/.test(title)) return 'it';
+  if (/^(?:jpn|ja)$/.test(tag) || /\b(?:japanese|japones)\b/.test(title)) return 'ja';
+  if (/^(?:rus|ru)$/.test(tag) || /\b(?:russian|russo)\b/.test(title)) return 'ru';
+  if (/^(?:kor|ko)$/.test(tag)) return 'ko';
+  if (/^(?:chi|zho|zh)$/.test(tag)) return 'zh';
+  return tag && tag !== 'und' ? tag.slice(0, 2) : '';
+}
+
+function isUsableReferenceTrack(track) {
+  if (track.codec_type !== 'audio' || track.disposition?.comment) return false;
+  const title = String(track.tags?.title || '').toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+  return !/commentary|comentario|audiodescri/.test(title) && normalizedAudioLang(track) !== 'pt';
+}
+
+function referenceTrackPair(videoSource, audioSource) {
+  const vTracks = (videoSource.tracks || []).filter(isUsableReferenceTrack);
+  const aTracks = (audioSource.tracks || []).filter(isUsableReferenceTrack);
+  if (!vTracks.length || !aTracks.length) return null;
+  const preferOrder = ['en', 'es', 'fr', 'ja', 'de', 'it', 'ko', 'zh', 'ru'];
+  for (const lang of preferOrder) {
+    const vt = vTracks.find(t => normalizedAudioLang(t) === lang);
+    const at = aTracks.find(t => normalizedAudioLang(t) === lang);
+    if (vt && at) return { videoTrack: vt.index, audioTrack: at.index, lang };
+  }
+  for (const vt of vTracks) {
+    const lang = normalizedAudioLang(vt);
+    if (!lang) continue;
+    const at = aTracks.find(t => normalizedAudioLang(t) === lang);
+    if (at) return { videoTrack: vt.index, audioTrack: at.index, lang };
+  }
+  const vtUnd = vTracks.find(t => !normalizedAudioLang(t)) || vTracks[0];
+  const atUnd = aTracks.find(t => !normalizedAudioLang(t)) || aTracks[0];
+  return !normalizedAudioLang(vtUnd) || !normalizedAudioLang(atUnd)
+    ? { videoTrack: vtUnd.index, audioTrack: atUnd.index, lang: normalizedAudioLang(vtUnd) || normalizedAudioLang(atUnd) || 'und' }
+    : null;
+}
+
+async function pcmEnvelope(source, trackIndex, ss, duration, signal) {
+  const { stdout } = await exec(ffmpeg, [
+    '-hide_banner', '-loglevel', 'error',
+    ...inputOptions(1000000, 1000000, 8000000), ...tlsInputOptions(source.url), ...ffHeaders(source.headers),
+    '-ss', ss.toFixed(3), '-t', duration.toFixed(3), '-i', source.url,
+    '-vn', '-sn', '-dn', '-map', '0:' + trackIndex, '-ac', '1', '-ar', String(syncSampleRate), '-f', 'f32le', 'pipe:1'
+  ], { signal, timeout: 8000, encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+  const pcm = new Float32Array(stdout.buffer, stdout.byteOffset, Math.floor(stdout.byteLength / 4));
+  const env = new Float32Array(Math.floor(pcm.length / syncEnvelopeBin));
+  for (let i = 0; i < env.length; i++) {
+    let sum = 0;
+    const base = i * syncEnvelopeBin;
+    for (let j = 0; j < syncEnvelopeBin; j++) sum += Math.abs(pcm[base + j]);
+    env[i] = sum / syncEnvelopeBin;
+  }
+  return env;
+}
+
+function correlateEnvelopes(vEnv, aEnv, aStart, probeTime) {
+  if (!vEnv.length || aEnv.length <= vEnv.length) return null;
+  let vMean = 0;
+  for (let i = 0; i < vEnv.length; i++) vMean += vEnv[i];
+  vMean /= vEnv.length;
+  let vNorm = 0;
+  const vZero = new Float32Array(vEnv.length);
+  for (let i = 0; i < vEnv.length; i++) {
+    const val = vEnv[i] - vMean;
+    vZero[i] = val;
+    vNorm += val * val;
+  }
+  vNorm = Math.sqrt(vNorm);
+  if (vNorm < 1e-6) return null;
+
+  const maxLag = aEnv.length - vEnv.length;
+  const scores = new Float32Array(maxLag + 1);
+  let bestLag = 0;
+  let bestScore = -1;
+  for (let lag = 0; lag <= maxLag; lag++) {
+    let aMean = 0;
+    for (let i = 0; i < vEnv.length; i++) aMean += aEnv[lag + i];
+    aMean /= vEnv.length;
+    let dot = 0;
+    let aNorm = 0;
+    for (let i = 0; i < vEnv.length; i++) {
+      const ax = aEnv[lag + i] - aMean;
+      dot += vZero[i] * ax;
+      aNorm += ax * ax;
+    }
+    const score = aNorm > 1e-9 ? dot / (vNorm * Math.sqrt(aNorm)) : 0;
+    scores[lag] = score;
+    if (score > bestScore) { bestScore = score; bestLag = lag; }
+  }
+  let secondScore = -1;
+  for (let lag = 0; lag <= maxLag; lag++) {
+    if (Math.abs(lag - bestLag) >= 20 && scores[lag] > secondScore) secondScore = scores[lag];
+  }
+  const offsetSec = (aStart + (bestLag * syncEnvelopeBin) / syncSampleRate) - probeTime;
+  return { offsetSec, score: bestScore, margin: bestScore - secondScore };
+}
+
+async function detectAutoSyncOffset(pair, signal) {
+  if (!pair || pair.video.source === pair.audio.source) return 0;
+  const cacheKey = syncCacheKey(pair);
+  const cached = syncCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.offset;
+
+  const refTracks = referenceTrackPair(pair.video.source, pair.audio.source);
+  if (!refTracks) return 0;
+
+  const generation = syncCacheGeneration;
+  const started = Date.now();
+  try {
+    const [remoteVideo, remoteAudio] = await Promise.all([
+      resolveMedia(pair.video.source, signal),
+      resolveMedia(pair.audio.source, signal)
+    ]);
+    const dur = pair.duration || 0;
+    if (dur < 90) return 0;
+    const radius = Math.min(20, Math.max(12, Math.ceil(pair.difference || 0) + 8));
+    const probeTimes = [Math.min(240, Math.max(45, Math.round(dur * 0.15)))];
+    if (dur >= 360) probeTimes.push(Math.round(dur * 0.5));
+
+    for (const probeTime of probeTimes) {
+      signal?.throwIfAborted();
+      const aStart = Math.max(0, probeTime - radius);
+      const aDur = (probeTime - aStart) + 25 + radius;
+      const [vEnv, aEnv] = await Promise.all([
+        pcmEnvelope(remoteVideo, refTracks.videoTrack, probeTime, 25, signal),
+        pcmEnvelope(remoteAudio, refTracks.audioTrack, aStart, aDur, signal)
+      ]);
+      const match = correlateEnvelopes(vEnv, aEnv, aStart, probeTime);
+      if (!match || match.score < 0.70 || match.margin < 0.025) continue;
+      const rawOffset = -match.offsetSec;
+      const autoOffset = Math.abs(rawOffset) < 0.08 ? 0 : Math.round(rawOffset * 1000) / 1000;
+      if (generation === syncCacheGeneration) {
+        syncCache.delete(cacheKey);
+        syncCache.set(cacheKey, { offset: autoOffset, score: Number(match.score.toFixed(4)), expires: Date.now() + syncCacheTTL });
+        if (syncCache.size > syncCacheLimit) syncCache.delete(syncCache.keys().next().value);
+        scheduleSyncCacheWrite();
+      }
+      console.log('[sync] trilha "%s" alinhada: %s%s s (score %s, %d ms)',
+        refTracks.lang, autoOffset > 0 ? '+' : '', autoOffset.toFixed(3), match.score.toFixed(3), Date.now() - started);
+      return autoOffset;
+    }
+    if (generation === syncCacheGeneration) {
+      syncCache.delete(cacheKey);
+      syncCache.set(cacheKey, { offset: 0, score: 0, expires: Date.now() + 3600000 });
+      if (syncCache.size > syncCacheLimit) syncCache.delete(syncCache.keys().next().value);
+      scheduleSyncCacheWrite();
+    }
+    return 0;
+  } catch (error) {
+    if (!signal?.aborted) console.warn('[sync] falha ao alinhar (%s): %s', refTracks.lang, failureReason(error));
+    return 0;
+  }
+}
+
+async function probeSeekKeyframe(source, offset, signal) {
+  try {
+    const { stdout } = await exec(ffprobe, [
+      '-v', 'error', ...inputOptions(1000000, 1000000, 6000000), ...tlsInputOptions(source.url), ...ffHeaders(source.headers),
+      '-select_streams', 'v:0', '-read_intervals', offset.toFixed(3) + '%+#1',
+      '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', source.url
+    ], { signal, timeout: 4500, windowsHide: true });
+    const pts = Number(String(stdout).trim().split(/[,\s]+/)[0]);
+    return Number.isFinite(pts) && pts >= 0 && Math.abs(pts - offset) <= 30 ? pts : offset;
+  } catch {
+    return offset;
+  }
+}
+
+async function prepareAudio(job, audio, startOffset = 0, workerSignal, copyts = false) {
   const key = createHash('sha256').update(JSON.stringify([
-    audio.source.url, audio.source.headers, audio.track.index, startOffset
+    audio.source.url, audio.source.headers, audio.track.index, startOffset, copyts
   ])).digest('hex').slice(0, 24);
   const cached = job.localAudio.get(key);
   if (cached && !cached.error && !cached.aborted) {
@@ -1093,7 +1325,7 @@ async function prepareAudio(job, audio, startOffset = 0, workerSignal) {
   const source = await resolveMedia(audio.source, signal);
   const maxBytes = 512 * 1024 * 1024;
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin', '-y',
-    ...mediaInput(source, startOffset), '-map', '0:' + audio.track.index, '-c:a', 'copy',
+    ...(copyts ? ['-copyts'] : []), ...mediaInput(source, startOffset), '-map', '0:' + audio.track.index, '-c:a', 'copy',
     '-live', '1', '-cluster_time_limit', '0', '-flush_packets', '1',
     '-fs', String(maxBytes), '-progress', 'pipe:1', '-f', 'matroska', path],
   { signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1177,7 +1409,7 @@ function muxAudioOptions(track, localAudio, relativeOffset, adjustment) {
   if (trim > 0) filters.push('atrim=start=' + trim.toFixed(3), 'asetpts=PTS-STARTPTS');
   if (delay > 0) {
     const milliseconds = Math.round(delay * 1000);
-    filters.push('adelay=' + Array(Math.max(2, track.channels || 2)).fill(milliseconds).join('|'));
+    filters.push('adelay=' + milliseconds + ':all=1');
   }
   const compatible = track.codec_name === 'aac' && track.profile === 'LC' &&
     track.channels === 2 && [44100, 48000].includes(Number(track.sample_rate));
@@ -1231,12 +1463,21 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
   const { video, audio } = combination;
   const offset = Math.min(startSeg * vodSegmentSeconds, Math.max(0, combination.duration - 1.5));
   const sameInput = video.source === audio.source;
+  const autoOffset = job.pairOffsets?.get(combination) || 0;
+  const adjustment = autoOffset + (job.audioOffsetSeconds || 0);
+  const useCopyTsSeek = !sameInput && offset > 0;
   let inputs;
   let localAudio;
   try {
+    const remoteVideo = await resolveMedia(video.source, worker.controller.signal);
     if (!sameInput) {
+      let audioSeek = offset;
+      if (useCopyTsSeek) {
+        const kf = await probeSeekKeyframe(remoteVideo, offset, worker.controller.signal);
+        audioSeek = Math.max(0, kf - adjustment);
+      }
       try {
-        localAudio = await prepareAudio(job, audio, offset, worker.controller.signal);
+        localAudio = await prepareAudio(job, audio, audioSeek, worker.controller.signal, useCopyTsSeek);
         worker.audioCapture = localAudio;
       } catch (error) {
         if (!worker.controller.signal.aborted && !job.controller.signal.aborted &&
@@ -1246,9 +1487,9 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
         throw error;
       }
     }
-    const remoteVideo = await resolveMedia(video.source, worker.controller.signal);
-    inputs = mediaInput(remoteVideo, offset);
+    inputs = useCopyTsSeek ? ['-copyts', ...mediaInput(remoteVideo, offset)] : mediaInput(remoteVideo, offset);
     if (localAudio) {
+      if (useCopyTsSeek && adjustment !== 0) inputs.push('-itsoffset', adjustment.toFixed(3));
       inputs.push('-protocol_whitelist', 'pipe', '-f', 'matroska', '-i', 'pipe:0');
     }
   } catch (error) {
@@ -1260,17 +1501,23 @@ async function muxChunked(job, worker, combination, startSeg, attemptId) {
   await mkdir(runDir, { recursive: true });
   worker.runDirs.add(runDir);
   const list = join(runDir, 'run.m3u8');
-  const relativeAudioOffset = localAudio ? Math.max(0, offset - localAudio.startOffset) : 0;
-  const tsArgs = offset > 0
-    ? ['-output_ts_offset', offset.toFixed(3)]
-    : ['-avoid_negative_ts', 'make_zero'];
-  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d)',
+  const relativeAudioOffset = !useCopyTsSeek && localAudio ? Math.max(0, offset - localAudio.startOffset) : 0;
+  const audioArgs = useCopyTsSeek
+    ? muxAudioOptions(audio.track, true, 0, 0)
+    : muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, adjustment);
+  const tsArgs = useCopyTsSeek
+    ? []
+    : offset > 0
+      ? ['-output_ts_offset', offset.toFixed(3)]
+      : ['-avoid_negative_ts', 'make_zero'];
+  console.log('[play] mux %s/%s worker=%d tentativa=%d: %s, início em %s s (seg %d, ajuste %s%s s)',
     job.type, job.id, worker.id, attemptId + 1,
-    sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2), startSeg);
+    sameInput ? 'arquivo único' : 'áudio por pipe', offset.toFixed(2), startSeg,
+    adjustment > 0 ? '+' : '', adjustment.toFixed(3));
   const child = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-xerror', '-nostdin',
     ...inputs,
     '-map', '0:' + video.track.index, '-map', sameInput ? '0:' + audio.track.index : '1:a:0',
-    '-c:v', 'copy', ...muxAudioOptions(audio.track, !!localAudio, relativeAudioOffset, job.audioOffsetSeconds),
+    '-c:v', 'copy', ...audioArgs,
     ...tsArgs, '-max_muxing_queue_size', '1024', '-shortest', '-f', 'hls',
     '-hls_time', String(vodSegmentSeconds), '-start_number', String(startSeg),
     '-hls_list_size', '0', '-hls_segment_type', 'mpegts', '-hls_flags', 'temp_file',
@@ -1430,6 +1677,7 @@ function newJob(identity, pairs = []) {
     ...identity,
     audioOffsetSeconds: config.audioOffsetSeconds || 0,
     pairs: selectFallback(pairs),
+    pairOffsets: new WeakMap(),
     activePairIndex: 0,
     duration: 0,
     totalSegments: 0,
@@ -1549,6 +1797,12 @@ function launchWorker(job, startSeg) {
       for (const pairIdx of orderedIndexes) {
         const pair = job.pairs[pairIdx];
         if (!pair || !pairAvailable(pair)) continue;
+        if (pair.video.source !== pair.audio.source && !job.pairOffsets.has(pair)) {
+          const syncSignal = AbortSignal.any([worker.controller.signal, AbortSignal.timeout(8000)]);
+          const detected = await detectAutoSyncOffset(pair, syncSignal);
+          if (worker.controller.signal.aborted || job.cancelled) return;
+          job.pairOffsets.set(pair, detected);
+        }
         let cursorSeg = Math.max(startSeg, worker.endSeg + 1);
         let emptyAttempts = 0;
         while (cursorSeg < job.totalSegments && !worker.controller.signal.aborted &&
@@ -1810,8 +2064,10 @@ const server = http.createServer(async (req, res) => {
         quarantined.clear();
         probeCacheGeneration++;
         probeCache.clear();
+        syncCacheGeneration++;
+        syncCache.clear();
         vodPlaylistCache = undefined;
-        await flushProbeCache();
+        await Promise.all([flushProbeCache(), flushSyncCache()]);
         return json(res, 200, { ok: true });
       }
       const input = await collect(req, 96 * 1024);
@@ -2049,6 +2305,7 @@ async function sweep() {
   try {
     const now = Date.now();
     if (pruneProbeCache()) scheduleProbeCacheWrite();
+    if (pruneSyncCache()) scheduleSyncCacheWrite();
     for (const [url, expires] of quarantined) if (expires <= now) quarantined.delete(url);
     for (const [id, entry] of searches) if (entry.expiry < now) searches.delete(id);
     for (const [id, job] of playback) {
