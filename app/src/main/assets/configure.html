@@ -114,7 +114,7 @@ dialog::backdrop{background:#040710c9}dialog form{display:grid;gap:10px}
         </ol>
         <div class="section-head"><h3>Gerenciador de Fontes</h3><button type="button" id="test-sources" class="button subtle" disabled>Testar fontes ativas</button></div>
         <div id="sources" class="source-grid"></div>
-        <div class="button-row"><button type="button" class="button secondary" id="add">+ Adicionar Fonte</button><button type="button" class="button" id="bulk-open">Colar em Lote</button></div>
+        <div class="button-row"><button type="button" class="button secondary" id="add">+ Adicionar Fonte</button><button type="button" class="button" id="bulk-open">Colar em Lote</button><button type="button" class="button secondary" id="torbox-open">Atalho TorBox (Torrentio)</button></div>
       </section>
       <section id="panel-quality" role="tabpanel" aria-labelledby="tab-quality" hidden>
         <div class="section-title"><h2>Qualidade e Áudio</h2></div>
@@ -141,6 +141,7 @@ dialog::backdrop{background:#040710c9}dialog form{display:grid;gap:10px}
 </div>
 <footer class="save-bar"><div class="save-inner"><div class="feedback" id="feedback" role="status" aria-live="polite"></div><div class="save-actions"><button type="button" class="button" id="restore" disabled>Restaurar Padrão</button><button type="submit" form="settings" class="button primary" id="save" disabled>Salvar Configurações</button></div></div></footer>
 <dialog id="bulk-dialog" aria-labelledby="bulk-title"><form id="bulk-form"><h2 id="bulk-title">Colar em Lote</h2><label for="bulk-urls">Cole uma URL de manifest.json por linha</label><textarea id="bulk-urls" rows="6" spellcheck="false" placeholder="https://…/manifest.json"></textarea><p class="hint" id="bulk-note" role="status"></p><div class="button-row"><button type="button" class="button" id="bulk-cancel">Cancelar</button><button type="submit" class="button primary">Adicionar fontes</button></div></form></dialog>
+<dialog id="torbox-dialog" aria-labelledby="torbox-title"><form id="torbox-form"><h2 id="torbox-title">Configurar TorBox via Torrentio</h2><label for="torbox-key">API Key do TorBox</label><input id="torbox-key" type="password" spellcheck="false" autocomplete="off" placeholder="Cole sua API Key do TorBox"><p class="hint">Gera automaticamente a URL do Torrentio com TorBox e trackers brasileiros (Comando, BluDV, Mico-Leão). Para usar AIOStreams ou Comet com TorBox, cole o manifest.json deles direto no painel.</p><p class="hint" id="torbox-note" role="status"></p><div class="button-row"><button type="button" class="button" id="torbox-cancel">Cancelar</button><button type="submit" class="button primary">Aplicar no Torrentio</button></div></form></dialog>
 <script>
 
 const el = id => document.getElementById(id);
@@ -444,6 +445,33 @@ el('bulk-form').addEventListener('submit', event => {
   el('bulk-dialog').close();
   el('bulk-urls').value = '';
   feedback(added ? added + ' fonte(s) adicionada(s). Salve para aplicar.' : 'Os manifestos colados já estão no painel.');
+});
+
+el('torbox-open').addEventListener('click', () => {
+  el('torbox-note').textContent = '';
+  el('torbox-dialog').showModal();
+  el('torbox-key').focus();
+});
+el('torbox-cancel').addEventListener('click', () => el('torbox-dialog').close());
+el('torbox-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const key = el('torbox-key').value.trim();
+  if (!key) { el('torbox-note').textContent = 'Informe a API Key do TorBox.'; return; }
+  const url = 'https://torrentio.strem.fun/providers=yts,eztv,rarbg,1337x,thepiratebay,kickasstorrents,torrentgalaxy,magnetdl,horriblesubs,nyaasi,tokyotosho,anidex,rutor,rutracker,comando,bludv,micoleaodublado|torbox=' +
+    encodeURIComponent(key) + '/manifest.json';
+  const slot = sources.find(row => row.id === 'torrentio') || sources.find(row => !row.url.trim());
+  if (slot) {
+    slot.url = url;
+    slot.enabled = true;
+  } else {
+    if (sources.length >= 16) { el('torbox-note').textContent = 'Limite de 16 linhas atingido.'; return; }
+    sources.push({ id: 'torrentio', name: 'Torrentio', url, enabled: true });
+  }
+  renderSources();
+  rememberDraft();
+  el('torbox-dialog').close();
+  el('torbox-key').value = '';
+  feedback('Torrentio + TorBox preenchido. Salve e teste a fonte.');
 });
 
 async function runAction(path, payload) {

@@ -1,3 +1,34 @@
+# MeuStreamMux-Docker
+
+Fork de [`darkk2493/MeuStreamMux-Android`](https://github.com/darkk2493/MeuStreamMux-Android) adaptado para rodar o motor **MeuStreamMux 1.4.0** em **Docker / ZimaOS**, centralizando cache e muxing HLS 4K HDR/1080p + áudio PT-BR para múltiplas Android TVs na rede local.
+
+## O que mudou para Docker / ZimaOS
+
+- **`Dockerfile` + `docker-compose.yml` + `deploy-zimaos.sh`**: empacota `server.mjs`, `configure.html` e `logo.svg` sobre `node:22-alpine` + `ffmpeg`/`ffprobe`, com `tmpfs` para segmentos HLS e healthcheck em `/healthz`.
+- **`STREAMMUX_ALLOW_LAN=1`**: libera o painel `/configure`, `/api/config`, `/api/status` e `/api/test-sources` para IPs privados da rede local (RFC1918) e atrás de reverse proxy HTTPS (`STREAMMUX_ORIGIN`).
+- **`STREAMMUX_MAX_JOBS=4`**: remove o limite fixo de 2 streams simultâneos para atender 3+ TVs ao mesmo tempo.
+- **TorBox**:
+  - No painel `/configure`, botão **Atalho TorBox (Torrentio)** gera a URL do Torrentio com TorBox e trackers PT-BR (`comando`, `bludv`, `micoleaodublado`).
+  - Também aceita qualquer manifest Stremio compatível (AIOStreams, Comet, FenixFlix) e variável opcional `TORBOX_API_KEY` na inicialização inicial.
+
+## Como subir
+
+### Docker Compose genérico
+
+```bash
+STREAMMUX_IP=192.168.68.19 docker compose up -d --build
+```
+
+### ZimaOS
+
+```bash
+./deploy-zimaos.sh
+```
+
+Depois abra `http://<IP_DO_ZIMAOS>:7000/configure`, configure suas fontes (ex: Torrentio+TorBox / AIOStreams + FenixFlix ou IPTV M3U), salve e copie o **Link de Rede** (`http://<IP>:7000/a/<token>/manifest.json`) para instalar no Nuvio/Stremio de cada Android TV.
+
+---
+
 # MeuStreamMux-Android · v1.1.0
 
 App Kotlin para celular, Android TV e TV Box, com motor MeuStreamMux 1.4.0. SDK mínimo 26 e alvo 34.

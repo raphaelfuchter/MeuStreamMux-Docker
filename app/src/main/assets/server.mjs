@@ -64,6 +64,9 @@ const lan = process.env.STREAMMUX_IP || Object.values(networkInterfaces()).flat(
 const lanOrigin = 'http://' + lan + ':' + port;
 const localOrigin = 'http://localhost:' + port;
 const publicOrigin = process.env.STREAMMUX_ORIGIN ? new URL(process.env.STREAMMUX_ORIGIN).origin : lanOrigin;
+const allowLanPanel = ['1', 'true', 'yes'].includes(String(process.env.STREAMMUX_ALLOW_LAN || '').toLowerCase());
+const maxActiveJobs = Math.max(1, Number.parseInt(process.env.STREAMMUX_MAX_JOBS || '2', 10) || 2);
+const maxPlaybackSessions = Math.max(maxActiveJobs * 4, 12);
 const dataDir = process.env.DATA_DIR || root;
 const stateFile = join(dataDir, 'config.local.json');
 const key = () => randomBytes(24).toString('hex');
@@ -72,6 +75,13 @@ try {
   config = JSON.parse(await readFile(stateFile, 'utf8'));
 } catch (error) {
   if (error.code !== 'ENOENT') throw error;
+  const torboxKey = String(process.env.TORBOX_API_KEY || '').trim();
+  if (torboxKey) {
+    const tbUrl = 'https://torrentio.strem.fun/providers=yts,eztv,rarbg,1337x,thepiratebay,kickasstorrents,torrentgalaxy,magnetdl,horriblesubs,nyaasi,tokyotosho,anidex,rutor,rutracker,comando,bludv,micoleaodublado|torbox=' +
+      encodeURIComponent(torboxKey) + '/manifest.json';
+    config.addons = [tbUrl];
+    config.sources = [{ id: 'torrentio', name: 'Torrentio', url: tbUrl, enabled: true }];
+  }
   await writeFile(stateFile, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' });
 }
 const toolsReady = Promise.all([['ffprobe', ffprobe], ['ffmpeg', ffmpeg]].map(async ([name, binary]) => {
@@ -1385,6 +1395,16 @@ function json(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
+function isPrivateAddress(address) {
+  const ip = String(address || '').replace(/^::ffff:/i, '');
+  if (!ip) return false;
+  if (ip === '::1' || ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd')) return true;
+  const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(ip);
+  if (!match) return false;
+  const [a, b] = [Number(match[1]), Number(match[2])];
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 function isLocal(req) {
   return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) &&
     ['localhost:' + port, '127.0.0.1:' + port, '[::1]:' + port].includes(req.headers.host);
@@ -1392,8 +1412,18 @@ function isLocal(req) {
 
 function isLocalPanel(req) {
   const plainIP = address => address?.replace(/^::ffff:/, '');
-  return isLocal(req) || (req.headers.host === new URL(lanOrigin).host &&
-    plainIP(req.socket.remoteAddress) === lan && plainIP(req.socket.localAddress) === lan);
+  if (isLocal(req)) return true;
+  if (allowLanPanel && isPrivateAddress(req.socket.remoteAddress)) return true;
+  return req.headers.host === new URL(lanOrigin).host &&
+    plainIP(req.socket.remoteAddress) === lan && plainIP(req.socket.localAddress) === lan;
+}
+
+function allowedPanelOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  const host = req.headers.host;
+  if (origin === 'http://' + host) return true;
+  return allowLanPanel && (origin === 'https://' + host || origin === publicOrigin);
 }
 
 function manifestURL(value) {
@@ -1501,6 +1531,10 @@ function manifestLinks(token) {
 const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url, localOrigin).pathname;
+    if (path === '/healthz' && ['GET', 'HEAD'].includes(req.method)) {
+      const ready = await toolsReady;
+      return json(res, ready ? 200 : 503, { ok: ready, activeJobs, sessions: playback.size });
+    }
     if (path === '/' && ['GET', 'HEAD'].includes(req.method)) {
       res.writeHead(302, { Location: '/configure', 'Cache-Control': 'no-store' });
       return res.end();
@@ -1515,13 +1549,13 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (path === '/api/status') {
-      if (!isLocal(req)) return json(res, 403, {});
+      if (!isLocal(req) && !(allowLanPanel && isLocalPanel(req))) return json(res, 403, {});
       const { rss, heapUsed } = process.memoryUsage();
-      return json(res, 200, { activeJobs, activeProbes, queuedProbes: probeWaiters.size,
+      return json(res, 200, { activeJobs, maxActiveJobs, activeProbes, queuedProbes: probeWaiters.size,
         sessions: playback.size, searches: searches.size, pendingCleanup: pendingCleanup.size, rss, heapUsed });
     }
     if (path === '/api/test-sources' || path === '/api/clear-cache') {
-      if (!isLocalPanel(req) || req.headers.origin !== 'http://' + req.headers.host) {
+      if (!isLocalPanel(req) || !allowedPanelOrigin(req)) {
         return json(res, 403, { error: 'Abra a configuração no próprio PC do servidor.' });
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
@@ -1572,7 +1606,7 @@ const server = http.createServer(async (req, res) => {
         return res.end(await readFile(join(root, 'configure.html')));
       }
       if (path === '/api/config' && req.method === 'POST') {
-        if (req.headers.origin !== 'http://' + req.headers.host ||
+        if (!allowedPanelOrigin(req) ||
             !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
           return json(res, 403, { error: 'Origem inválida.' });
         }
@@ -1702,7 +1736,7 @@ const server = http.createServer(async (req, res) => {
         return res.end();
       }
       if (!job || (req.method === 'GET' && job.ended && (job.cancelled || !job.ready || job.endSent))) {
-        if (activeJobs >= 2 || (!job && playback.size >= 12)) return json(res, 503, {});
+        if (activeJobs >= maxActiveJobs || (!job && playback.size >= maxPlaybackSessions)) return json(res, 503, {});
         const previous = job;
         job = newJob(identity);
         playback.delete(hls[1]); // Refresh insertion order when an existing token starts a new session.
@@ -1715,7 +1749,7 @@ const server = http.createServer(async (req, res) => {
         return res.end();
       }
       if (!job.started) {
-        if (activeJobs >= 2) return json(res, 503, { error: 'Há duas reproduções em andamento.' });
+        if (activeJobs >= maxActiveJobs) return json(res, 503, { error: 'Limite de reproduções simultâneas atingido (' + maxActiveJobs + ').' });
         job.started = true;
         console.log('[hls] GET playlist %s/%s', job.type, job.id);
         start(job).catch(error => {
