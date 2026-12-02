@@ -85,26 +85,27 @@ flowchart LR
 
 ## Instalação rápida
 
-### Opção 1: Docker Compose
+### Opção 1: Docker Compose (imagem pré-compilada no GHCR — `amd64` e `arm64`)
 
-Clone o repositório e suba o container informando o IP do seu servidor na variável `STREAMMUX_IP` (para que os links gerados para as TVs apontem para o IP da máquina na LAN, e não para o IP interno da bridge Docker):
+Baixe o [`docker-compose.yml`](docker-compose.yml) (ou clone o repositório) e suba o container informando o IP do seu servidor na variável `STREAMMUX_IP` (para que os links gerados para as TVs apontem para o IP da máquina na LAN, e não para o IP interno da bridge Docker):
 
 ```bash
 git clone https://github.com/raphaelfuchter/MeuStreamMux-Docker.git
 cd MeuStreamMux-Docker
-STREAMMUX_IP=192.168.1.50 docker compose up -d --build
+STREAMMUX_IP=192.168.1.50 docker compose up -d
 ```
 
 Se quiser iniciar já com TorBox pré-configurado na primeira subida:
 
 ```bash
-STREAMMUX_IP=192.168.1.50 TORBOX_API_KEY=sua_chave_aqui docker compose up -d --build
+STREAMMUX_IP=192.168.1.50 TORBOX_API_KEY=sua_chave_aqui docker compose up -d
 ```
+
+*(Caso queira compilar a imagem localmente a partir do código-fonte, basta adicionar `--build` ao comando acima).*
 
 ### Opção 2: Docker CLI puro
 
 ```bash
-docker build -t meustreammux:latest .
 docker run -d \
   --name meustreammux \
   --restart unless-stopped \
@@ -114,7 +115,7 @@ docker run -d \
   -e STREAMMUX_MAX_JOBS=4 \
   -v "$(pwd)/data:/data" \
   --mount type=tmpfs,destination=/tmp/mux,tmpfs-size=2147483648 \
-  meustreammux:latest
+  ghcr.io/raphaelfuchter/meustreammux-docker:latest
 ```
 
 ### Opção 3: Atrás de proxy reverso HTTPS (Caddy / Traefik / Nginx)

@@ -1,6 +1,7 @@
 services:
   meustreammux:
     container_name: meustreammux
+    image: ghcr.io/raphaelfuchter/meustreammux-docker:latest
     build: .
     restart: unless-stopped
     ports:
