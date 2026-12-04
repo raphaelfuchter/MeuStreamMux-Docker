@@ -2,13 +2,13 @@
   <img src="app/src/main/assets/logo.svg" alt="MeuStreamMux" width="88" height="88" />
   <h1>MeuStreamMux-Docker</h1>
   <p>
-    <strong>Servidor Docker para parear vídeos 4K HDR / 1080p com áudio dublado em Português (PT-BR) em tempo real via HLS para Android TV, Nuvio e Stremio.</strong>
+    <strong>Servidor Docker para parear vídeos 4K HDR / 1080p com áudio dublado (PT-BR, ES-LAT, EN ou múltiplos idiomas + legendas WebVTT) em tempo real via HLS para Android TV, Nuvio e Stremio.</strong>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Docker-Node%2022%20Alpine-2496ED?logo=docker&logoColor=white" alt="Docker Node 22 Alpine" />
     <img src="https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white" alt="FFmpeg" />
     <img src="https://img.shields.io/badge/Multi--TV-HLS%20VOD%20%2B%20Seek-7B42BC" alt="Multi-TV HLS VOD" />
-    <img src="https://img.shields.io/badge/Motor-v1.4.0-65DDFF" alt="Motor v1.4.0" />
+    <img src="https://img.shields.io/badge/Motor-v1.5.0-65DDFF" alt="Motor v1.5.0" />
   </p>
   <p>
     Fork adaptado de <a href="https://github.com/darkk2493/MeuStreamMux-Android">darkk2493/MeuStreamMux-Android</a> para execução centralizada em qualquer servidor, NAS ou homelab via Docker.
@@ -24,7 +24,7 @@ Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuS
 - **Zero manutenção nas TVs:** basta colar a URL do manifesto uma vez no Nuvio/Stremio de cada TV — sem precisar instalar APK, conceder permissões de bateria ou manter serviços em segundo plano.
 - **Mais estabilidade em 4K HDR e controle completo (seek):** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, o remux entrega playlist HLS VOD completa (permitindo avançar e voltar o vídeo no player) com limpeza contínua de segmentos antigos em `/tmp/mux`, evitando falta de espaço e engasgos.
 - **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todos os dispositivos da rede.
-- **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
+- **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável direto no painel (`2`, `4` ou `6` streams) ou via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
 - **Rede local integrada:** se você já hospeda **AIOStreams**, **Comet** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem com latência mínima na rede local.
 
 ---
@@ -60,15 +60,15 @@ flowchart LR
 
 ### Etapas do fluxo
 
-1. **Descoberta e filtragem:** ao buscar um filme ou série (`/stream/{movie|series}/{id}.json`), o servidor consulta os addons cadastrados em paralelo, mantendo apenas streams com cache confirmado (TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link) ou reservas de áudio PT-BR (FenixFlix / `brasil-rd`). Streams incompatíveis (como 4K AVC ou Dolby Vision puro sem fallback HDR10) são descartados antes mesmo da sondagem.
+1. **Descoberta e filtragem:** ao buscar um filme ou série (`/stream/{movie|series}/{id}.json`), o servidor consulta os addons cadastrados em paralelo, mantendo apenas streams com cache confirmado (TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link) ou reservas de áudio (FenixFlix / FrostStream / `brasil-rd` / similares). Streams incompatíveis (como 4K AVC ou Dolby Vision puro sem fallback HDR10) e episódios divergentes de séries são descartados antes da sondagem.
 2. **Sondagem com cache (`ffprobe`):** analisa duração exata, taxa de quadros (FPS), resolução, perfil de cor (HDR10/SDR) e idioma das trilhas de áudio, salvando os metadados em `probe-cache.json` por 24 horas.
 3. **Plano B com IPTV M3U (VOD):** se os addons não retornarem áudio PT-BR compatível e uma lista M3U estiver configurada, o motor consulta o título no Cinemeta e verifica faixas em português na lista VOD.
-4. **Pareamento inteligente:** cruza faixas de vídeo 4K/1080p com faixas PT-BR exigindo diferença de duração de até `8s` (priorizando `≤ 1s`) e compatibilidade de FPS (`≤ 0.05` de diferença) para evitar dessincronia progressiva.
+4. **Pareamento inteligente e auto-sincronia:** cruza faixas de vídeo 4K/1080p com faixas no idioma configurado (`pt-BR`, `es-419`, `en` ou `all`) exigindo diferença de duração de até `8s` (priorizando `≤ 1s`) e compatibilidade de FPS (`≤ 0.05` de diferença), aplicando filtro passa-banda de voz (`300–3000 Hz`) quando precisa calcular offset automático.
 5. **Remux sob demanda em HLS VOD:**
    - O `/hls/<token>/index.m3u8` entrega uma playlist `VOD` completa (`#EXT-X-ENDLIST`) calculada pela duração real, habilitando o controle de avançar/voltar (seek) nos players.
    - Se o vídeo e o áudio vêm de fontes diferentes, um processo `ffmpeg` dedicado extrai apenas a faixa de áudio escolhida a partir do ponto atual para um arquivo `.mka` temporário e o entrega via `pipe:0` ao `ffmpeg` principal.
    - O vídeo é copiado integralmente sem reencodificação (`-c:v copy`), preservando **4K HDR10/Dolby Vision** com uso mínimo de CPU.
-   - A faixa de áudio é copiada diretamente (`-c:a copy`) quando já está em AAC-LC estéreo (44.1/48 kHz) sem offset configurado; caso contrário, aplica `atrim`/`adelay` e converte para AAC 192 kbps estéreo.
+   - A faixa de áudio é copiada diretamente (`-c:a copy`) quando já está em AAC-LC estéreo (44.1/48 kHz) sem offset configurado; caso contrário, aplica `atrim`/`adelay` (incluindo offset fino global ou por fonte) e converte para AAC 192 kbps estéreo. No modo **Todos os idiomas (`all`)**, entrega também trilhas de áudio secundárias e legendas WebVTT compatíveis no master HLS; se um link de áudio expirar (`403`/`404`/`410`/`502`), invalida o cache e tenta o próximo par automaticamente.
    - Os segmentos MPEG-TS de `6s` são gravados em `/tmp/mux` com pausa automática quando o adiantamento passa de `12` segmentos, limpeza contínua mantendo até `40` segmentos ao redor da posição atual e retomada automática em quedas de rede ou quarentena de `12h` para fontes quebradas.
 
 ---
@@ -76,9 +76,10 @@ flowchart LR
 ## Principais adaptações deste fork para Docker
 
 - **`Dockerfile` enxuto:** baseado em `node:22-alpine` com `ffmpeg` (inclui `ffprobe`) e `tzdata`, reutilizando diretamente `app/src/main/assets/{server.mjs,configure.html,logo.svg}` sem duplicar código.
-- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources` e `/api/clear-cache` para IPs privados da rede local (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
-- **Suporte multi-TV (`STREAMMUX_MAX_JOBS=4`):** substitui o limite fixo de 2 sessões simultâneas do app Android por um valor configurável via variável de ambiente.
-- **Atalho TorBox no painel Web:** botão **Atalho TorBox (Torrentio)** na aba *Fontes e Pareamento* para gerar automaticamente o manifesto do Torrentio com TorBox e trackers brasileiros (`comando`, `bludv`, `micoleaodublado`).
+- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources`, `/api/test-m3u` e `/api/clear-cache` para IPs privados da rede local (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
+- **Multi-idioma + legendas WebVTT + diagnóstico em tempo real:** sincronizado com o motor v1.5.0 do upstream (`audioMode`: `pt-BR`, `es-419`, `en`, `all`), offset manual por fonte, teste direto da lista IPTV M3U, aviso automático quando buscas em segundo plano terminam e medidor de streams ativos / uso temporário HLS.
+- **Suporte multi-TV (`2 / 4 / 6` no painel ou `STREAMMUX_MAX_JOBS=4`):** configura o máximo de streams simultâneos tanto na interface web quanto por variável de ambiente.
+- **Gerador Torrentio multi-Debrid no painel Web:** botão para gerar o manifesto do Torrentio já configurado para **TorBox**, **Real-Debrid**, **AllDebrid** ou **Premiumize**, com trackers brasileiros quando em PT-BR.
 - **Bootstrap opcional com `TORBOX_API_KEY`:** permite pré-configurar o Torrentio + TorBox automaticamente no primeiro boot quando `config.local.json` ainda não existe.
 - **Healthcheck nativo (`GET /healthz`):** valida que o servidor HTTP, o `ffmpeg` e o `ffprobe` estão operacionais.
 
@@ -146,7 +147,7 @@ mux.seudominio.com {
    http://<IP_DO_SERVIDOR>:7000/configure
    ```
 2. Na aba **Fontes e Pareamento**, adicione pelo menos uma fonte de vídeo e uma de áudio PT-BR:
-   - **TorBox via Torrentio:** clique em **Atalho TorBox (Torrentio)** e cole sua API Key obtida em [torbox.app/settings](https://torbox.app/settings?section=account).
+   - **Debrid via Torrentio:** clique no gerador de **Torrentio**, escolha o provedor (`TorBox`, `Real-Debrid`, `AllDebrid` ou `Premiumize`) e cole sua API Key (ex.: [torbox.app/settings](https://torbox.app/settings?section=account)).
    - **TorBox / outros Debrids via Comet, Meteor ou AIOStreams:** configure sua chave Debrid no addon desejado e cole a URL do `manifest.json` gerada.
    - **Áudio PT-BR:** o **FenixFlix** já vem pré-preenchido por padrão (sem tokens pessoais); você também pode adicionar seu link do **FrostStream**, **Brasil RD** ou informar sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
 3. Clique em **Testar fontes ativas** e depois em **Salvar Configurações**.
@@ -169,7 +170,7 @@ mux.seudominio.com {
 | `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.1.50`, etc.). Obrigatório em Docker bridge. |
 | `STREAMMUX_ORIGIN` | `http://<IP>:7000` | Origem pública usada nas URLs caso acesse via HTTPS / proxy reverso. |
 | `STREAMMUX_ALLOW_LAN` | `1` (no Docker) | Libera acesso ao painel `/configure` e `/api/status` para a rede local privada (RFC1918). |
-| `STREAMMUX_MAX_JOBS` | `4` (no Docker) | Limite máximo de streams HLS ativos simultaneamente. |
+| `STREAMMUX_MAX_JOBS` | `4` (no Docker) | Limite padrão de streams HLS ativos simultaneamente (sobrescrito se configurado no painel: `2`, `4` ou `6`). |
 | `STREAMMUX_IDLE_MS` | `600000` (10 min) | Tempo mínimo de inatividade antes de encerrar e limpar uma sessão HLS. |
 | `TORBOX_API_KEY` | *(vazio)* | Opcional. Pré-popula Torrentio + TorBox no primeiro boot se não houver addons salvos. |
 | `TZ` | `America/Sao_Paulo` | Fuso horário do container para logs e agendamentos. |
@@ -184,7 +185,8 @@ mux.seudominio.com {
 | `/a/<token>/manifest.json` | `GET` | Manifesto Stremio/Nuvio protegido por token aleatório gerado no servidor. |
 | `/hls/<token>/index.m3u8` | `GET` / `HEAD` | Playlist HLS VOD gerada sob demanda com suporte a avançar/voltar (seek). |
 | `/play-latest.m3u8` | `GET` | Redireciona para o último stream HLS ativo (útil para abrir no VLC). |
-| `/api/status` | `GET` | Métricas em tempo real (jobs ativos, sondagens, sessões, buscas e uso de RAM). |
+| `/api/status` | `GET` | Métricas em tempo real (streams ativos, sondagens, sessões, buscas, uso de RAM e disco temporário HLS; aceita `?light=1`). |
+| `/api/test-m3u` | `POST` | Valida o acesso HTTP à lista IPTV M3U informada e conta entradas detectadas. |
 | `/healthz` | `GET` | Healthcheck leve para Docker (`200` quando servidor e FFmpeg/FFprobe estão prontos). |
 
 ---
@@ -214,5 +216,5 @@ App Kotlin para celular, Android TV e TV Box, com motor MeuStreamMux 1.4.0. SDK 
 
 ## Créditos
 
-- Projeto original e motor MeuStreamMux: [**darkk2493/MeuStreamMux-Android**](https://github.com/darkk2493/MeuStreamMux-Android)
+- Projeto original e motor MeuStreamMux: [**VitalDev (@darkk2493)**](https://github.com/darkk2493/MeuStreamMux-Android)
 - Adaptação Docker, suporte multi-TV e atalho TorBox: [**raphaelfuchter**](https://github.com/raphaelfuchter)
