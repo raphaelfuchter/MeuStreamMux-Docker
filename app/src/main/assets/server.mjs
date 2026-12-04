@@ -860,35 +860,42 @@ function pairAvailable(pair) {
   return !isQuarantined(pair.video.source.url) && !isQuarantined(pair.audio.source.url);
 }
 
-function same4KFile(a, b) {
+function qualityLimits(profile) {
+  const perQuality = profile?.maxPerQuality;
+  if (![2, 3, 4, 5, 6].includes(perQuality)) return { ultra: 2, fullHD: 1 };
+  return { ultra: perQuality, fullHD: perQuality };
+}
+
+function sameVideoFile(a, b) {
   const left = a.video.source;
   const right = b.video.source;
   const leftSize = left.displaySize || left.size;
   const rightSize = right.displaySize || right.size;
-  return (leftSize > 0 && leftSize === rightSize) ||
-    (left.infoHash && left.infoHash === right.infoHash) ||
-    (a.duration > 0 && a.duration === b.duration);
+  if (left.infoHash && right.infoHash && left.infoHash === right.infoHash) return true;
+  if (leftSize > 0 && rightSize > 0) return leftSize === rightSize;
+  return a.duration > 0 && a.duration === b.duration;
 }
 
-function streamOptions(pairs) {
+function streamOptions(pairs, profile = config.profile) {
+  const limits = qualityLimits(profile);
   const seen = new Set();
   const ultra = [];
-  let fullHD;
+  const fullHD = [];
   for (const pair of pairs) {
     if (!pairAvailable(pair)) continue;
     const tier = videoTier(pair.video);
-    if ((tier !== 2160 && tier !== 1080) || (tier === 2160 && ultra.length >= 2) ||
-        (tier === 1080 && fullHD)) continue;
-    if (tier === 2160 && ultra.some(option => same4KFile(option.pair, pair))) continue;
+    if ((tier !== 2160 && tier !== 1080) ||
+        (tier === 2160 && ultra.length >= limits.ultra) ||
+        (tier === 1080 && fullHD.length >= limits.fullHD)) continue;
+    const list = tier === 2160 ? ultra : fullHD;
+    if (list.some(option => sameVideoFile(option.pair, pair))) continue;
     const videoKey = videoFingerprint(pair.video);
     if (seen.has(videoKey)) continue;
     seen.add(videoKey);
-    const option = { pair, tier, videoKey, ordinal: tier === 2160 ? ultra.length : 0 };
-    if (tier === 2160) ultra.push(option);
-    else fullHD = option;
-    if (ultra.length === 2 && fullHD) break;
+    list.push({ pair, tier, videoKey, ordinal: list.length });
+    if (ultra.length >= limits.ultra && fullHD.length >= limits.fullHD) break;
   }
-  return fullHD ? [...ultra, fullHD] : ultra;
+  return [...ultra, ...fullHD];
 }
 
 function playbackPairs(pairs, identity) {
@@ -898,7 +905,7 @@ function playbackPairs(pairs, identity) {
   if (identity.tier === undefined) return selectFallback(available);
   const sameTier = available.filter(pair => videoTier(pair.video) === identity.tier);
   const first = sameTier.find(pair => videoFingerprint(pair.video) === identity.videoKey);
-  const options = streamOptions(available).filter(option =>
+  const options = streamOptions(available, config.profile).filter(option =>
     identity.tier === 2160 || option.tier === identity.tier);
   const ordered = [first, ...options.map(option => option.pair), ...sameTier].filter(Boolean);
   return selectFallback([...new Set(ordered)]);
@@ -1109,22 +1116,28 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
               if (best) {
                 const waitingForHeavy = upstreamCount < queues.length || pendingHeavy.size > 0 ||
                   queues.some(queue => queue.pending.some(heavyFullHD));
-                const options = streamOptions(pairs);
+                const limits = qualityLimits(settings.profile);
+                const targetCount = settings.profile?.mode === '4k' ? limits.ultra
+                  : settings.profile?.mode === '1080p' ? limits.fullHD
+                  : limits.ultra + limits.fullHD;
+                const needFullHD = settings.profile?.mode !== '4k';
+                const need4K = settings.profile?.mode !== '1080p';
+                const options = streamOptions(visiblePairs(pairs, settings.profile), settings.profile);
                 const fullHD = options.find(option => option.tier === 1080);
-                const onlyProxy4K = options.some(option => option.tier === 2160 && !option.pair.video.source.directVideo);
+                const onlyProxy4K = need4K && options.some(option => option.tier === 2160 && !option.pair.video.source.directVideo);
                 const preferredQueued = queues.some(queue => queue.pending.some(stream =>
-                  (!fullHD && stream.resolutionHint === 1080) ||
+                  (needFullHD && !fullHD && stream.resolutionHint === 1080) ||
                   (onlyProxy4K && stream.directVideo && stream.resolutionHint === 2160)));
-                const waitingForPreferred = (!fullHD || onlyProxy4K) &&
+                const waitingForPreferred = ((needFullHD && !fullHD) || onlyProxy4K) &&
                   (upstreamCount < queues.length || pendingPreferred.size > 0 || preferredQueued);
                 onProgress?.(pairs);
-                const waitingFor4K = videoTier(best.video) === 1080 && pending4K.size > 0;
+                const waitingFor4K = need4K && videoTier(best.video) === 1080 && pending4K.size > 0;
                 const waitingForLibrary = awaitingLibrary || pendingLibrary.size > 0 ||
                   queues.some(queue => queue.pending.some(stream => stream.libraryPriority &&
                     budgetAvailable(stream, largeLimit)));
                 const waitingForAddonProbe = queues.some(queue => !queue.loaded || (!queue.probed && queue.pending.length));
                 if (!waitingForAddonProbe && !waitingForLibrary && !waitingFor4K && !waitingForPreferred && !(waitingForHeavy && fullHD && lightFullHD(fullHD.pair)) &&
-                    options.length >= 3 && upstreamCount === queues.length && !active &&
+                    options.length >= targetCount && upstreamCount === queues.length && !active &&
                     !queues.some(queue => queue.pending.some(candidate => candidate.audioReserve || candidate.preferredAudio))) finish();
               }
             }
@@ -1184,7 +1197,8 @@ async function findSources(type, id, settings, budget = 9500, early = true, onPr
                   resolutionHint(label + ' ' + filename) >= 1080 });
             } catch { /* Invalid stream URL. */ }
           }
-          const total = settings.candidateQuota ?? Math.max(15, queues.length * 3);
+          const limits = qualityLimits(settings.profile);
+          const total = settings.candidateQuota ?? Math.max(15, queues.length * Math.max(3, Math.max(limits.ultra, limits.fullHD) + 1));
           const quota = Math.floor(total / queues.length) + Number(index < total % queues.length);
           const audioHint = stream => {
             const text = stream.release.normalize('NFD').replace(/\p{Diacritic}/gu, '');
@@ -2442,11 +2456,13 @@ function readConfiguration(input) {
     const active = next.sources.filter(source => source.enabled && source.url).map(source => source.url);
     next.addons = [...new Set([...config.addons.filter(url => active.includes(url)), ...active])];
     const profile = input.profile;
+    const maxPerQuality = profile?.maxPerQuality ?? null;
     if (!profile || !['default', '4k', '1080p'].includes(profile.mode) ||
-        (profile.maxGB !== null && (!Number.isFinite(profile.maxGB) || profile.maxGB <= 0))) {
+        (profile.maxGB !== null && (!Number.isFinite(profile.maxGB) || profile.maxGB <= 0)) ||
+        (maxPerQuality !== null && ![2, 3, 4, 5, 6].includes(maxPerQuality))) {
       throw new Error('Perfil ou tamanho máximo inválido.');
     }
-    next.profile = profile;
+    next.profile = { mode: profile.mode, maxGB: profile.maxGB, maxPerQuality };
   } else {
     if (!Array.isArray(input.addons) || !input.addons.length || input.addons.length > 12) {
       throw new Error('Informe de 1 a 12 addons.');
@@ -2676,6 +2692,7 @@ const server = http.createServer(async (req, res) => {
           await rename(stateFile + '.tmp', stateFile);
           const changed = selectedAudioMode(config) !== selectedAudioMode(next) ||
             config.language !== next.language || config.vodM3u !== next.vodM3u ||
+            (config.profile?.maxPerQuality ?? null) !== (next.profile?.maxPerQuality ?? null) ||
             JSON.stringify(config.addons) !== JSON.stringify(next.addons);
           config = next;
           if (changed) searches.clear();
@@ -2776,7 +2793,7 @@ const server = http.createServer(async (req, res) => {
       const origin = isLocal(req) ? 'http://127.0.0.1:' + port : req.headers.host === new URL(lanOrigin).host ? lanOrigin : publicOrigin;
       const mode = selectedAudioMode(config);
       const response = { streams: streamOptions(visiblePairs(
-        pairs.filter(pair => audioPriority(pair.audio.track, mode) > 0), config.profile))
+        pairs.filter(pair => audioPriority(pair.audio.track, mode) > 0), config.profile), config.profile)
         .map(option => televisionStream(option, origin, type, id)) };
       if (!response.streams.length) {
         console.log('[stream] %s: %d pares verificados, nenhum elegível para as vagas do perfil', identifier, pairs.length);

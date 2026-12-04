@@ -122,7 +122,8 @@ dialog::backdrop{background:#040710c9}dialog form{display:grid;gap:10px}
       <section id="panel-quality" role="tabpanel" aria-labelledby="tab-quality" hidden>
         <div class="section-title"><h2>Qualidade e Áudio</h2></div>
         <div class="card fields">
-          <div><label for="profile">Fila de exibição</label><select id="profile"><option value="default">Padrão · 2x 4K + 1x 1080p</option><option value="4k">Apenas 4K</option><option value="1080p">Apenas 1080p</option></select></div>
+          <div><label for="profile">Fila de exibição</label><select id="profile"><option value="default">Padrão · 4K + 1080p</option><option value="4k">Apenas 4K</option><option value="1080p">Apenas 1080p</option></select></div>
+          <div><label for="max-per-quality">Opções por qualidade</label><select id="max-per-quality"><option value="">Padrão · 2x 4K + 1x 1080p</option><option value="2">2x por qualidade</option><option value="3">3x por qualidade</option><option value="4">4x por qualidade</option><option value="5">5x por qualidade</option><option value="6">6x por qualidade</option></select></div>
           <div><label for="max-concurrent-streams">Telas Simultâneas (Multi-TV)</label><select id="max-concurrent-streams"><option value="2">2 telas</option><option value="4" selected>4 telas (Recomendado)</option><option value="6">6 telas</option></select></div>
           <div><label for="max-gb">Tamanho máximo (GB)</label><input id="max-gb" type="number" min="0.01" step="any" placeholder="Sem limite"></div>
           <div><label for="language">Idioma de Áudio Preferido / Modo Exclusivo</label><select id="language"><option value="pt-BR">Português (PT-BR)</option><option value="es-419">Español Latino (ES-LAT)</option><option value="en">Inglês (EN)</option><option value="all">Todos os idiomas</option></select><p class="hint">Os três idiomas individuais entregam uma faixa. Todos os idiomas mantém as faixas disponíveis do vídeo, o áudio selecionado e legendas.</p></div>
@@ -208,7 +209,7 @@ function snapshot() {
   return { sources, audioMode: el('language').value,
     maxConcurrentStreams: Number(el('max-concurrent-streams').value),
     vodM3u: el('vod-m3u').value.trim(), audioOffsetSeconds: el('audio-offset').valueAsNumber,
-    profile: { mode: el('profile').value, maxGB: el('max-gb').value === '' ? null : el('max-gb').valueAsNumber } };
+    profile: { mode: el('profile').value, maxGB: el('max-gb').value === '' ? null : el('max-gb').valueAsNumber, maxPerQuality: el('max-per-quality').value === '' ? null : Number(el('max-per-quality').value) } };
 }
 function rememberDraft() {
   dirty = JSON.stringify(snapshot()) !== savedState;
@@ -359,6 +360,7 @@ function apply(data) {
   if (data.version) el('version').textContent = data.version;
   el('profile').value = data.profile?.mode || 'default';
   el('max-gb').value = data.profile?.maxGB ?? '';
+  el('max-per-quality').value = [2, 3, 4, 5, 6].includes(data.profile?.maxPerQuality) ? String(data.profile.maxPerQuality) : '';
   updateOffset();
   renderSources();
 }
@@ -417,7 +419,7 @@ async function save() {
 }
 el('settings').noValidate = true;
 el('settings').addEventListener('submit', event => { event.preventDefault(); save(); });
-for (const id of ['language', 'profile', 'max-gb', 'vod-m3u', 'max-concurrent-streams']) el(id).addEventListener('change', rememberDraft);
+for (const id of ['language', 'profile', 'max-per-quality', 'max-gb', 'vod-m3u', 'max-concurrent-streams']) el(id).addEventListener('change', rememberDraft);
 el('audio-offset').addEventListener('input', () => { updateOffset(); rememberDraft(); });
 el('add').addEventListener('click', () => {
   if (sources.length >= 16) return;
