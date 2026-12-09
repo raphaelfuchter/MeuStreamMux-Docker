@@ -2511,16 +2511,31 @@ function televisionStream(option, origin, type, id) {
   const layout = /^(\d+\.\d+)(?:\(|$)/.exec(audioTrack.channel_layout || '')?.[1];
   const channels = layout || ({ mono: '1.0', stereo: '2.0' })[audioTrack.channel_layout] ||
     (audioTrack.channels ? audioTrack.channels + ' canais' : 'canais indisponíveis');
+  const nativeAudio = source === audioSource;
+  const hasOriginalEnglish = nativeAudio && selectedAudioMode(config) === 'all' && source.tracks.some(item =>
+    item.codec_type === 'audio' && item.index !== audioTrack.index && audioLanguage(item) === 'en');
+  const manual = config.audioOffsetSeconds || config.sources?.some(row =>
+    row.enabled && row.url === audioSource.addonManifest && row.audioOffsetSec);
+  // score > 0 = detectAutoSyncOffset casou a voz; só existe depois da 1ª reprodução do par
+  const synced = syncCache.get(syncCacheKey(pair));
+  const vocalConfirmed = !nativeAudio && !manual && synced?.expires > Date.now() && synced.score > 0;
+  let audioBadge = '';
+  if (audioLanguage(audioTrack) === 'pt-BR') {
+    audioBadge = nativeAudio ? '🟢 Áudio PT-BR Nativo' + (hasOriginalEnglish ? ' + Original' : '')
+      : vocalConfirmed ? '🔵 Sincronia Externa PT-BR • Vocal Confirmada' : '🟡 Sincronia Externa PT-BR • Verificar Áudio';
+  } else if (!nativeAudio) {
+    audioBadge = vocalConfirmed ? '[Sincronia Vocal Confirmada]' : '[⚠ Risco de Delay / Não Verificado]';
+  }
   const release = source.filename || source.label || 'Release indisponível';
   const releaseLine = release.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   return {
     name: 'MeuStreamMux ⚡\n' + quality + format, title,
-    description: [title, '🎬 ' + (releaseLine || 'Release indisponível'),
+    description: [title, ...(audioBadge ? [audioBadge] : []), '🎬 ' + (releaseLine || 'Release indisponível'),
       '🔊 Áudio: ' + langLabel + ' (' + channels + ') · Fonte Áudio: ' + addonName(audioSource),
       '📦 Vídeo: ' + (codec[track.codec_name] || track.codec_name || 'Codec indisponível') +
         ' · Fonte Vídeo: ' + addonName(source)].join('\n'),
     url: origin + '/hls/' + playbackToken(type, id, option) + '/index.m3u8',
-    behaviorHints: { notWebReady: false }
+    behaviorHints: { notWebReady: false, ...(source.filename ? { filename: source.filename } : {}) }
   };
 }
 
