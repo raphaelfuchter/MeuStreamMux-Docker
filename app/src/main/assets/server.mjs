@@ -2529,7 +2529,7 @@ function televisionStream(option, origin, type, id) {
   const release = source.filename || source.label || 'Release indisponível';
   const releaseLine = release.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   return {
-    name: 'MeuStreamMux ⚡\n' + quality + format, title,
+    name: quality + format, title,
     description: [title, ...(audioBadge ? [audioBadge] : []), '🎬 ' + (releaseLine || 'Release indisponível'),
       '🔊 Áudio: ' + langLabel + ' (' + channels + ') · Fonte Áudio: ' + addonName(audioSource),
       '📦 Vídeo: ' + (codec[track.codec_name] || track.codec_name || 'Codec indisponível') +
