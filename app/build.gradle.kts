@@ -2,7 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
-val muxAbi = providers.gradleProperty("muxAbi").orElse("arm64-v8a").get()
+val muxAbi = providers.gradleProperty("muxAbi").orElse("universal").get()
 require(muxAbi in setOf("arm64-v8a", "universal")) { "Invalid muxAbi: $muxAbi" }
 android {
     namespace = "com.meustreammux.android"
@@ -11,8 +11,8 @@ android {
         applicationId = "com.meustreammux.android"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10402
-        versionName = "1.1.0"
+        versionCode = 10600
+        versionName = "1.6.0"
         ndk {
             abiFilters += "arm64-v8a"
             if (muxAbi == "universal") abiFilters += "armeabi-v7a"

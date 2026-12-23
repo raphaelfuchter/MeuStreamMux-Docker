@@ -20,12 +20,13 @@ class MuxBackgroundService : Service() {
         private const val LOG_LIMIT = 40
         fun lastLogs(): String = synchronized(logLock) { recentLogs.joinToString("\n") }
 
-        private fun recordLog(line: String) {
-            if (line.isBlank() || line.contains(" JSON: ")) return
-            val safe = line.replace(Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE), "[URL privada]")
+        internal fun safeLog(line: String): String = line.replace(Regex("https?://[^\\s\"'<>]+", RegexOption.IGNORE_CASE), "[URL privada]")
                 .replace(Regex("/(?:a|hls)/[\\w.-]+"), "/[token]")
                 .replace(Regex("(?i)\\b(?:authorization|cookie|proxy-authorization|set-cookie)\\s*:.*"), "[cabeçalho privado]")
                 .replace(Regex("(?i)\\b(?:token|api[_-]?key|password|secret|signature|username)=[^&\\s]+"), "[credencial]")
+        private fun recordLog(line: String) {
+            if (line.isBlank() || line.contains(" JSON: ")) return
+            val safe = safeLog(line)
             synchronized(logLock) {
                 if (recentLogs.size >= LOG_LIMIT) recentLogs.removeFirst()
                 recentLogs.addLast(safe.take(400))
@@ -35,12 +36,23 @@ class MuxBackgroundService : Service() {
         private val tempLock = Any()
         private val activeTemp = mutableSetOf<File>()
         const val STOP = "com.meustreammux.android.STOP"
+        @Volatile var activePort = 0
+            private set
         @Volatile var enabled = false
             private set
         @Volatile var message = "Servidor desligado"
             private set
     }
 
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var listening = false
+    private val startupTimeout = Runnable {
+        if (enabled && !listening && !stopping) {
+            message = "O motor não iniciou nas portas 7000 a 7010 em 20 s."
+            recordLog(message)
+            stopSelf()
+        }
+    }
     private val lock = Any()
     private var child: java.lang.Process? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -57,7 +69,7 @@ class MuxBackgroundService : Service() {
         if (enabled) return START_NOT_STICKY
         val notification = foregroundNotification()
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(7000, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(7000, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
             startForeground(7000, notification)
         }
@@ -69,6 +81,7 @@ class MuxBackgroundService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeuStreamMux:server")
             .apply { setReferenceCounted(false); acquire() }
         acquireWifiLock()
+        main.postDelayed(startupTimeout, 20000)
         Thread({ runEngine() }, "mux-engine").start()
         return START_NOT_STICKY
     }
@@ -125,23 +138,36 @@ class MuxBackgroundService : Service() {
             }
             engineProcess = process
             // redirectErrorStream(true) combines stdout and stderr into this pipe.
-            var listening = false
+            var lastError: String? = null
             process.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach {
                     recordLog(it)
-                    if (it.startsWith("Rede:")) listening = true
-                    if (!listening && it.contains("EADDRINUSE")) message = "A porta 7000 já está em uso."
-                    if (listening && !stopping) message = "Servidor em execução"
+                    val port = it.removePrefix("MUX_LISTENING=").toIntOrNull()
+                    if (!listening && it.startsWith("MUX_LISTENING=") && port != null && port in 7000..7010) {
+                        listening = true
+                        main.removeCallbacks(startupTimeout)
+                        main.post {
+                            if (!stopping && process.isAlive) {
+                                activePort = port
+                                message = "Servidor em execução"
+                                getSystemService(NotificationManager::class.java).notify(7000, foregroundNotification())
+                            }
+                        }
+                    }
+                    if (Regex("Error:|EADDRINUSE|EACCES|CANNOT LINK EXECUTABLE|fatal", RegexOption.IGNORE_CASE).containsMatchIn(it)) {
+                        lastError = safeLog(it).trim().take(300)
+                    }
+
                 }
             }
             val code = process.waitFor()
             recordLog("Node encerrou com código $code.")
-            if (!stopping && message != "A porta 7000 já está em uso.") message = "Motor encerrado (código $code)."
+            if (!stopping) message = lastError ?: "Motor encerrado (código $code)."
         } catch (error: Exception) {
-            if (!stopping) recordLog("Falha no motor: ${error.javaClass.simpleName}")
-            if (!stopping) message = if (error is IllegalStateException) {
-                error.message ?: "Motor nativo indisponível."
-            } else "Falha ao iniciar o motor (${error.javaClass.simpleName})."
+            if (!stopping) {
+                message = safeLog(error.message ?: error.javaClass.simpleName).take(300)
+                recordLog("Falha no motor: $message")
+            }
         } finally {
             engineProcess?.let { process ->
                 if (process.isAlive) {
@@ -199,19 +225,21 @@ class MuxBackgroundService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), immutable)
         val stop = PendingIntent.getService(this, 1, Intent(this, MuxBackgroundService::class.java).setAction(STOP), immutable)
         return Notification.Builder(this, "mux")
-            .setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("MeuStreamMux")
-            .setContentText("Servidor local · porta 7000").setOngoing(true).setContentIntent(open)
-            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Desligar", stop).build())
+            .setSmallIcon(android.R.drawable.stat_sys_upload).setContentTitle("MeuStreamMux Ativo")
+            .setContentText(if (activePort > 0) "Servidor rodando na porta $activePort" else "Iniciando servidor…").setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Parar Servidor", stop).build())
             .build()
     }
 
     override fun onDestroy() {
         stopping = true
+        main.removeCallbacks(startupTimeout)
         synchronized(lock) { child?.destroy(); child = null }
         wifiLock?.let { if (it.isHeld) it.release() }
         wifiLock = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        activePort = 0
         enabled = false
         if (message == "Servidor em execução" || message == "Iniciando servidor…") message = "Servidor desligado"
         stopForeground(STOP_FOREGROUND_REMOVE)

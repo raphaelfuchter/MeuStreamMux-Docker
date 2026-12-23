@@ -28,11 +28,13 @@ import java.net.URL
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
-    private val local = "http://127.0.0.1:7000"
+    private val port get() = MuxBackgroundService.activePort
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private var visible = false
-    private var configLoaded = false
+    private var checkingEngine = false
+    private var launchError: String? = null
+    private var panelPort = 0
     private val appBackground = Color.rgb(9, 14, 23)
     private val surface = Color.rgb(17, 27, 43)
     private val border = Color.rgb(40, 57, 82)
@@ -60,14 +62,17 @@ class MainActivity : Activity() {
 
     private val poll = object : Runnable {
         override fun run() {
-            if (!visible) return
+            if (!visible || checkingEngine) return
+            checkingEngine = true
             io.execute {
-                val links = if (MuxBackgroundService.enabled) loadLinks() else null
-                val connection = localConnection()
+                val health = if (MuxBackgroundService.enabled) checkEngine() else null
+                val connection = runCatching { localConnection() }.getOrDefault(Connection(false, null))
                 main.post {
+                    checkingEngine = false
                     if (!visible || isDestroyed) return@post
-                    render(links, connection)
-                    main.postDelayed(this, 1000)
+                    render(health, connection)
+                    main.removeCallbacks(this)
+                    main.postDelayed(this, if (MuxBackgroundService.enabled && health?.online != true) 250 else 1000)
                 }
             }
         }
@@ -120,12 +125,15 @@ class MainActivity : Activity() {
         motor = label("", 14).also { checklist.addView(it) }
         network = label("", 14).also { checklist.addView(it) }
         checklist.addView(label("Na 1ª busca no Nuvio, aguarde ~20s e toque em atualizar (↻)", 13, muted))
+        checklist.addView(label("Dica: Para melhor desempenho em 4K, rode o MeuStreamMux no celular Android ou PC Windows e conecte à TV via Wi-Fi.", 12, muted).apply {
+            setPadding(0, dp(8), 0, 0)
+        })
         controls.addView(checklist, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
 
         copyHere = button(controls, "Copiar Link Local (127.0.0.1)") { copy(localLink) }
         copyLan = button(controls, "Copiar Link de Rede (Wi-Fi)") { copy(lanLink) }
         config = button(controls, "Abrir Painel de Configurações") { showConfiguration() }
-        button(controls, "Desativar otimização de bateria") { requestBatteryExemption() }
+        button(controls, "Otimização de bateria (opcional)") { requestBatteryExemption() }
 
         logToggle = button(controls, "Últimos Logs do Servidor  ▾") {
             val expand = logPanel.visibility != View.VISIBLE
@@ -174,7 +182,7 @@ class MainActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     val uri = request.url
-                    return uri.scheme != "http" || uri.host != "127.0.0.1" || uri.port != 7000
+                    return uri.scheme != "http" || uri.host != "127.0.0.1" || uri.port != port
                 }
             }
         }
@@ -212,11 +220,13 @@ class MainActivity : Activity() {
     }
 
     private fun showConfiguration() {
+        val current = port
+        if (current == 0) return
         home.visibility = View.GONE
         configuration.visibility = View.VISIBLE
-        if (!configLoaded) {
-            web.loadUrl("$local/configure")
-            configLoaded = true
+        if (panelPort != current) {
+            web.loadUrl("http://127.0.0.1:$current/configure")
+            panelPort = current
         }
         closeConfig.requestFocus()
     }
@@ -237,26 +247,55 @@ class MainActivity : Activity() {
         if (MuxBackgroundService.enabled) {
             stopService(intent)
         } else {
+            launchError = null
+            try {
+                startForegroundService(intent)
+            } catch (error: RuntimeException) {
+                launchError = MuxBackgroundService.safeLog(error.message ?: error.javaClass.simpleName)
+                render(null)
+                return
+            }
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
                 !getPreferences(MODE_PRIVATE).getBoolean("notification-asked", false)) {
                 getPreferences(MODE_PRIVATE).edit().putBoolean("notification-asked", true).apply()
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 12)
             }
-            startForegroundService(intent)
         }
+        main.removeCallbacks(poll)
+        main.post(poll)
     }
 
-    private fun loadLinks(): JSONObject? {
-        val c = URL("$local/api/config").openConnection(Proxy.NO_PROXY) as HttpURLConnection
-        return try {
+    private fun readServerJson(current: Int, path: String): JSONObject {
+        val c = URL("http://127.0.0.1:$current$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        try {
             c.connectTimeout = 800
             c.readTimeout = 1000
-            if (c.responseCode != 200) null else {
-                val data = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                if (data.optString("version") == "1.4.0" && data.optBoolean("ready")) data.optJSONObject("links") else null
+            val status = c.responseCode
+            check(status == 200) { "$path respondeu HTTP $status." }
+            return JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+        } finally { c.disconnect() }
+    }
+
+    private data class EngineHealth(val online: Boolean, val port: Int, val links: JSONObject? = null, val detail: String? = null)
+
+    private fun checkEngine(): EngineHealth? {
+        val current = port
+        if (current == 0) return null
+        try {
+            check(readServerJson(current, "/manifest.json").optString("id") == "local.meustreammux") {
+                "A porta $current respondeu com outro aplicativo."
             }
-        } catch (_: Exception) { null } finally { c.disconnect() }
+        } catch (error: Exception) {
+            return EngineHealth(false, current, detail = MuxBackgroundService.safeLog(error.message ?: error.javaClass.simpleName))
+        }
+        return try {
+            val data = readServerJson(current, "/api/config")
+            EngineHealth(true, current, data.optJSONObject("links"),
+                if (data.optBoolean("ready")) null else "FFmpeg ou FFprobe indisponivel. Confira os logs.")
+        } catch (error: Exception) {
+            EngineHealth(true, current, detail = MuxBackgroundService.safeLog(error.message ?: error.javaClass.simpleName))
+        }
     }
 
     private data class Connection(val wifi: Boolean, val ipv4: String?)
@@ -280,7 +319,7 @@ class MainActivity : Activity() {
         return Connection(wifi, wifiIp ?: ethernetIp)
     }
 
-    private fun render(links: JSONObject?, connection: Connection = Connection(false, null)) {
+    private fun render(health: EngineHealth?, connection: Connection = Connection(false, null)) {
         val text = MuxBackgroundService.lastLogs().ifBlank { "Nenhum registro nesta sessão." }
         if (logs.text.toString() != text) {
             val follow = !logScroll.canScrollVertically(1)
@@ -289,16 +328,21 @@ class MainActivity : Activity() {
                 logScroll.scrollTo(0, (logs.height - logScroll.height).coerceAtLeast(0))
             }
         }
-        localLink = links?.optString("local")?.takeIf { it.isNotEmpty() }
-        lanLink = links?.optString("lan")?.takeIf { value ->
+        val running = MuxBackgroundService.enabled
+        val port = this.port
+        val online = running && port > 0 && health?.online == true && health.port == port
+        localLink = if (online) health?.links?.optString("local")?.takeIf { it.isNotEmpty() }
+            ?: "http://127.0.0.1:$port/manifest.json" else null
+        val configuredLan = if (online) health?.links?.optString("lan")?.takeIf { value ->
             val host = Uri.parse(value).host.orEmpty()
             host.isNotEmpty() && host != "localhost" && !host.startsWith("127.")
-        }
-        val running = MuxBackgroundService.enabled
-        val online = localLink != null
+        } else null
+        val localPath = localLink?.let { Uri.parse(it).encodedPath }
+        lanLink = configuredLan ?: connection.ipv4?.takeIf { localPath != null }?.let { "http://$it:$port$localPath" }
+        val detail = launchError ?: health?.detail
         val badge = when {
-            online -> "Servidor Ativo • Porta 7000"
-            running -> "Iniciando • Porta 7000"
+            online -> "Servidor Ativo • Porta $port"
+            running -> "Iniciando servidor…"
             else -> "Parado"
         }
         if (status.text.toString() != badge || status.background == null) {
@@ -307,12 +351,13 @@ class MainActivity : Activity() {
             status.background = rounded(if (online) Color.rgb(15, 48, 41) else surface, dp(20), if (online) mint else border)
         }
         motor.text = when {
-            online -> "● Motor & Porta 7000 · Ativo"
-            running -> "◌ Motor & Porta 7000 · ${MuxBackgroundService.message}"
-            MuxBackgroundService.message == "Servidor desligado" -> "○ Motor & Porta 7000 · Parado"
-            else -> "○ Motor & Porta 7000 · Parado · ${MuxBackgroundService.message}"
+            online -> "● Motor & Porta $port · Ativo"
+            running -> "◌ Motor · ${MuxBackgroundService.message}"
+            MuxBackgroundService.message == "Servidor desligado" -> "○ Motor · Parado"
+            else -> "○ Motor · Parado · ${MuxBackgroundService.message}"
         }
-        motor.setTextColor(if (online) mint else muted)
+        if (detail != null) motor.append(" | $detail")
+        motor.setTextColor(if (online && detail == null) mint else muted)
         val ip = connection.ipv4
         network.text = when {
             connection.wifi -> "● Wi-Fi conectado · IP local: ${ip ?: "indisponível"}"
@@ -324,10 +369,10 @@ class MainActivity : Activity() {
         copyHere.isEnabled = online
         copyLan.isEnabled = lanLink != null
         config.isEnabled = online
-        if (!running && configLoaded) {
+        if (panelPort != 0 && panelPort != port) {
             if (configuration.visibility == View.VISIBLE) hideConfiguration()
             web.stopLoading()
-            configLoaded = false
+            panelPort = 0
         }
     }
 

@@ -1,0 +1,99 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: ABI do APK
+        type: choice
+        options:
+          - arm64-v8a
+          - universal
+        default: universal
+      distribution:
+        description: Preview assinado para testes ou release oficial
+        type: choice
+        options:
+          - preview
+          - release
+        default: preview
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MUX_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
+      MUX_DISTRIBUTION: ${{ inputs.distribution || 'preview' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install ELF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf binutils
+      - name: Fetch signed Termux packages and package the runtime
+        run: bash scripts/fetch-runtime.sh "$MUX_ARCHITECTURE"
+      - name: Assemble and verify APK
+        id: build
+        env:
+          MUX_RELEASE_KEYSTORE_BASE64: ${{ inputs.distribution == 'release' && secrets.MUX_RELEASE_KEYSTORE_BASE64 || '' }}
+          MUX_RELEASE_STORE_PASSWORD: ${{ inputs.distribution == 'release' && secrets.MUX_RELEASE_STORE_PASSWORD || '' }}
+          MUX_RELEASE_KEY_ALIAS: ${{ inputs.distribution == 'release' && secrets.MUX_RELEASE_KEY_ALIAS || '' }}
+          MUX_RELEASE_KEY_PASSWORD: ${{ inputs.distribution == 'release' && secrets.MUX_RELEASE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          suffix=arm64
+          if [[ "$MUX_ARCHITECTURE" == universal ]]; then suffix=universal; fi
+          if [[ "$MUX_DISTRIBUTION" == release ]]; then
+            : "${MUX_RELEASE_KEYSTORE_BASE64:?Configure a keystore privada do release}"
+            : "${MUX_RELEASE_STORE_PASSWORD:?Configure a senha da keystore}"
+            : "${MUX_RELEASE_KEY_ALIAS:?Configure o alias da assinatura}"
+            : "${MUX_RELEASE_KEY_PASSWORD:?Configure a senha da chave}"
+            umask 077
+            export MUX_RELEASE_KEYSTORE="$RUNNER_TEMP/mux-release.keystore"
+            trap 'rm -f -- "$MUX_RELEASE_KEYSTORE"' EXIT
+            printf '%s' "$MUX_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$MUX_RELEASE_KEYSTORE"
+            unset MUX_RELEASE_KEYSTORE_BASE64
+            gradle --no-daemon :app:assembleRelease "-PmuxAbi=$MUX_ARCHITECTURE"
+            apk=app/build/outputs/apk/release/app-release.apk
+          else
+            gradle --no-daemon :app:assembleDebug "-PmuxAbi=$MUX_ARCHITECTURE"
+            apk=app/build/outputs/apk/debug/app-debug.apk
+            suffix="$suffix-preview"
+          fi
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/mux-apk-entries.txt"
+          abis=(arm64-v8a)
+          if [[ "$MUX_ARCHITECTURE" == universal ]]; then abis+=(armeabi-v7a); fi
+          for abi in "${abis[@]}"; do
+            for binary in libnode.so libffmpeg.so libffprobe.so; do
+              grep -Fx "lib/$abi/$binary" "$RUNNER_TEMP/mux-apk-entries.txt"
+            done
+            for elf in app/src/main/jniLibs/"$abi"/*.so; do
+              grep -Fx "lib/$abi/${elf##*/}" "$RUNNER_TEMP/mux-apk-entries.txt"
+            done
+          done
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$apk" | tee "$RUNNER_TEMP/mux-certs.txt"
+          if [[ "$MUX_DISTRIBUTION" == preview ]]; then
+            grep -F 'certificate SHA-256 digest: 814b46d46d2bef7903be35f233c80e0cd37dc98fa10011bd02eefb9ef50ebea5' "$RUNNER_TEMP/mux-certs.txt"
+          fi
+          version="$(sed -n 's/^[[:space:]]*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts)"
+          test -n "$version"
+          output="MeuStreamMux-v$version-$suffix.apk"
+          cp "$apk" "$output"
+          sha256sum "$output" > "$output.sha256"
+          wc -c "$output"
+          echo "apk=$output" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.apk }}
+          path: |
+            ${{ steps.build.outputs.apk }}
+            ${{ steps.build.outputs.apk }}.sha256
+          if-no-files-found: error

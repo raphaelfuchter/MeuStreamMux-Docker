@@ -8,7 +8,7 @@ on:
         options:
           - arm64-v8a
           - universal
-        default: arm64-v8a
+        default: universal
       distribution:
         description: Preview assinado para testes ou release oficial
         type: choice
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      MUX_ARCHITECTURE: ${{ inputs.architecture || 'arm64-v8a' }}
+      MUX_ARCHITECTURE: ${{ inputs.architecture || 'universal' }}
       MUX_DISTRIBUTION: ${{ inputs.distribution || 'preview' }}
     steps:
       - uses: actions/checkout@v4
@@ -87,9 +87,13 @@ jobs:
           test -n "$version"
           output="MeuStreamMux-v$version-$suffix.apk"
           cp "$apk" "$output"
+          sha256sum "$output" > "$output.sha256"
+          wc -c "$output"
           echo "apk=$output" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.build.outputs.apk }}
-          path: ${{ steps.build.outputs.apk }}
+          path: |
+            ${{ steps.build.outputs.apk }}
+            ${{ steps.build.outputs.apk }}.sha256
           if-no-files-found: error

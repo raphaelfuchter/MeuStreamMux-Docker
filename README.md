@@ -1,220 +1,77 @@
-<div align="center">
-  <img src="app/src/main/assets/logo.svg" alt="MeuStreamMux" width="88" height="88" />
-  <h1>MeuStreamMux-Docker</h1>
-  <p>
-    <strong>Servidor Docker para parear vídeos 4K HDR / 1080p com áudio dublado (PT-BR, ES-LAT, EN ou múltiplos idiomas + legendas WebVTT) em tempo real via HLS para Android TV, Nuvio e Stremio.</strong>
-  </p>
-  <p>
-    <img src="https://img.shields.io/badge/Docker-Node%2022%20Alpine-2496ED?logo=docker&logoColor=white" alt="Docker Node 22 Alpine" />
-    <img src="https://img.shields.io/badge/FFmpeg-8.x-007808?logo=ffmpeg&logoColor=white" alt="FFmpeg" />
-    <img src="https://img.shields.io/badge/Multi--TV-HLS%20VOD%20%2B%20Seek-7B42BC" alt="Multi-TV HLS VOD" />
-    <img src="https://img.shields.io/badge/Motor-v1.5.0-65DDFF" alt="Motor v1.5.0" />
-  </p>
-  <p>
-    Fork adaptado de <a href="https://github.com/darkk2493/MeuStreamMux-Android">darkk2493/MeuStreamMux-Android</a> para execução centralizada em qualquer servidor, NAS ou homelab via Docker.
-  </p>
-</div>
+<p align="center"><img src="./logo.svg" alt="MeuStreamMux logo" width="96"></p>
 
----
+<h1 align="center">MeuStreamMux</h1>
 
-## Por que rodar em Docker no servidor em vez do APK na TV?
+<p align="center">Local Real-Time Media Remuxing &amp; Voice Activity Detection (VAD) Audio Synchronization Engine for Android TV, Fire TV &amp; Android</p>
 
-Quando você tem **várias Android TVs ou TV Boxes em casa**, centralizar o MeuStreamMux em um container Docker traz ganhos imediatos:
+<p align="center">
+  <img alt="Node.js runtime" src="https://img.shields.io/badge/Node.js-Runtime-339933?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white">
+  <img alt="FFmpeg media processing" src="https://img.shields.io/badge/FFmpeg-Media%20processing-007808?style=flat-square&amp;logo=ffmpeg&amp;logoColor=white">
+  <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-16874E?style=flat-square&amp;logo=android&amp;logoColor=white">
+  <img alt="License not stated" src="https://img.shields.io/badge/License-Not%20stated-6B7280?style=flat-square">
+</p>
 
-- **Zero manutenção nas TVs:** basta colar a URL do manifesto uma vez no Nuvio/Stremio de cada TV — sem precisar instalar APK, conceder permissões de bateria ou manter serviços em segundo plano.
-- **Mais estabilidade em 4K HDR e controle completo (seek):** TV Boxes sofrem com pouca RAM, armazenamento lento e economia de energia agressiva do Android. No servidor, o remux entrega playlist HLS VOD completa (permitindo avançar e voltar o vídeo no player) com limpeza contínua de segmentos antigos em `/tmp/mux`, evitando falta de espaço e engasgos.
-- **Cache compartilhado entre todas as TVs:** o cache de sondagem do `ffprobe` (`probe-cache.json`, válido por 24h), o cache de busca em memória e a quarentena de links ruins (12h) são aproveitados por todos os dispositivos da rede.
-- **Múltiplas TVs ao mesmo tempo:** o limite de reproduções simultâneas é configurável direto no painel (`2`, `4` ou `6` streams) ou via `STREAMMUX_MAX_JOBS` (padrão `4` no Docker).
-- **Rede local integrada:** se você já hospeda **AIOStreams**, **Comet** ou listas **IPTV M3U** no mesmo servidor, as consultas acontecem com latência mínima na rede local.
+<p align="center"><a href="#technical-overview">English</a> · <a href="#visão-geral-técnica">Português (Brasil)</a> · <a href="https://github.com/darkk2493/MeuStreamMux-Android/releases">GitHub Releases</a></p>
 
----
+## Technical overview
 
-## Como funciona por dentro
+MeuStreamMux runs a local **Node.js** media service on the Android device. The bundled **FFprobe** inspects the inputs and **FFmpeg** analyzes audio samples and produces HLS playlists and segments on demand. A player can connect on the same device or over the local network.
 
-```mermaid
-flowchart LR
-    subgraph Fontes["Fontes Stremio / Debrid / VOD"]
-        V["Vídeo 4K HDR / 1080p<br/>(Torrentio + TorBox/RD, Comet, AIOStreams)"]
-        A["Áudio PT-BR<br/>(FenixFlix, Debrid, IPTV M3U)"]
-    end
+| Feature | How it works |
+| --- | --- |
+| **External audio synchronization** | The engine filters audio samples from both tracks to **300–3,000 Hz**. Adaptive voice activity detection (VAD) identifies speech and silence, downweights windows with little usable speech, and compares speech patterns across several points to estimate the audio offset. |
+| **Incompatible cut detection** | If windows produce conflicting offsets, the engine can flag the pair as incompatible and withhold automatic alignment. |
+| **On-demand HLS remuxing** | Direct remuxing packages the selected tracks into HLS. FFmpeg copies the compressed video stream with `-c:v copy` and processes the audio as needed. |
+| **Keyframe seek and resume** | The direct remux path places `-ss` before the FFmpeg input and uses a video keyframe as the restart point. When the total duration is available, the server provides it to compatible players through `X-Stream-Duration-Ms` and `#EXT-X-TOTAL-DURATION`. |
+| **Extended pause** | A **15-minute inactivity window** keeps the HLS session available during a pause. |
+| **LAN configuration** | The responsive `/configure` panel is available from a browser on the same network at `http://<DEVICE_IP>:7000/configure` by default. |
 
-    subgraph Mux["MeuStreamMux Docker (:7000)"]
-        P["Descoberta + FFprobe<br/>(Cache 24h · FPS · Duração · HDR)"]
-        R["Pareamento Inteligente<br/>(Δ duração ≤ 8s · Δ FPS ≤ 0.05)"]
-        F["FFmpeg Remux HLS VOD<br/>(-c:v copy · AAC · segmentos 6s sob demanda)"]
-        P --> R --> F
-    end
+## Quick installation
 
-    subgraph Clientes["Clientes na Rede"]
-        TV1["Android TV 1 (Nuvio / Stremio)"]
-        TV2["Android TV 2 (Nuvio / Stremio)"]
-        TV3["Android TV 3 / VLC"]
-    end
+1. On Fire TV or Android TV, open **Downloader by AFTVnews**, enter **`5098651`**, and install the APK. You can also open the [Downloader shortcut](https://aftv.news/5098651).
+2. To install from a browser, download the APK from [GitHub Releases](https://github.com/darkk2493/MeuStreamMux-Android/releases). Choose the **universal** build if you are unsure whether the device uses ARM64 or ARMv7. When prompted, allow the app that opened the APK to install it.
+3. Open **MeuStreamMux**, select **Ligar Servidor**, and open **Painel de Configurações**. To connect a player, copy the local manifest link for playback on the same device or the network link for playback on another device on the same LAN.
 
-    V --> P
-    A --> P
-    F --> TV1
-    F --> TV2
-    F --> TV3
-```
+## Ecosystem and community forks
 
-### Etapas do fluxo
+| Project | Role |
+| --- | --- |
+| [NuvioMux-TV](https://github.com/darkk2493/NuvioMux-TV) | Playback client for Android TV and Fire TV. |
+| [MeuStreamMux-Windows](https://github.com/darkk2493/MeuStreamMux-Windows) | Desktop edition of the media engine for Windows. |
+| [raphaelfuchter/MeuStreamMux-Docker](https://github.com/raphaelfuchter/MeuStreamMux-Docker) | Community-maintained Docker/Linux fork. |
 
-1. **Descoberta e filtragem:** ao buscar um filme ou série (`/stream/{movie|series}/{id}.json`), o servidor consulta os addons cadastrados em paralelo, mantendo apenas streams com cache confirmado (TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link) ou reservas de áudio (FenixFlix / FrostStream / `brasil-rd` / similares). Streams incompatíveis (como 4K AVC ou Dolby Vision puro sem fallback HDR10) e episódios divergentes de séries são descartados antes da sondagem.
-2. **Sondagem com cache (`ffprobe`):** analisa duração exata, taxa de quadros (FPS), resolução, perfil de cor (HDR10/SDR) e idioma das trilhas de áudio, salvando os metadados em `probe-cache.json` por 24 horas.
-3. **Plano B com IPTV M3U (VOD):** se os addons não retornarem áudio PT-BR compatível e uma lista M3U estiver configurada, o motor consulta o título no Cinemeta e verifica faixas em português na lista VOD.
-4. **Pareamento inteligente e auto-sincronia:** cruza faixas de vídeo 4K/1080p com faixas no idioma configurado (`pt-BR`, `es-419`, `en` ou `all`) exigindo diferença de duração de até `8s` (priorizando `≤ 1s`) e compatibilidade de FPS (`≤ 0.05` de diferença), aplicando filtro passa-banda de voz (`300–3000 Hz`) quando precisa calcular offset automático.
-5. **Remux sob demanda em HLS VOD:**
-   - O `/hls/<token>/index.m3u8` entrega uma playlist `VOD` completa (`#EXT-X-ENDLIST`) calculada pela duração real, habilitando o controle de avançar/voltar (seek) nos players.
-   - Se o vídeo e o áudio vêm de fontes diferentes, um processo `ffmpeg` dedicado extrai apenas a faixa de áudio escolhida a partir do ponto atual para um arquivo `.mka` temporário e o entrega via `pipe:0` ao `ffmpeg` principal.
-   - O vídeo é copiado integralmente sem reencodificação (`-c:v copy`), preservando **4K HDR10/Dolby Vision** com uso mínimo de CPU.
-   - A faixa de áudio é copiada diretamente (`-c:a copy`) quando já está em AAC-LC estéreo (44.1/48 kHz) sem offset configurado; caso contrário, aplica `atrim`/`adelay` (incluindo offset fino global ou por fonte) e converte para AAC 192 kbps estéreo. No modo **Todos os idiomas (`all`)**, entrega também trilhas de áudio secundárias e legendas WebVTT compatíveis no master HLS; se um link de áudio expirar (`403`/`404`/`410`/`502`), invalida o cache e tenta o próximo par automaticamente.
-   - Os segmentos MPEG-TS de `6s` são gravados em `/tmp/mux` com pausa automática quando o adiantamento passa de `12` segmentos, limpeza contínua mantendo até `40` segmentos ao redor da posição atual e retomada automática em quedas de rede ou quarentena de `12h` para fontes quebradas.
+## Visão geral técnica
 
----
+O MeuStreamMux executa um serviço de mídia em **Node.js** no próprio dispositivo Android. O **FFprobe** identifica as faixas e suas durações, e o **FFmpeg** analisa amostras de áudio e gera playlists e segmentos HLS sob demanda. O player pode se conectar no mesmo aparelho ou pela rede local.
 
-## Principais adaptações deste fork para Docker
-
-- **`Dockerfile` enxuto:** baseado em `node:22-alpine` com `ffmpeg` (inclui `ffprobe`) e `tzdata`, reutilizando diretamente `app/src/main/assets/{server.mjs,configure.html,logo.svg}` sem duplicar código.
-- **Painel acessível na LAN (`STREAMMUX_ALLOW_LAN=1`):** libera `/configure`, `/api/config`, `/api/status`, `/api/test-sources`, `/api/test-m3u` e `/api/clear-cache` para IPs privados da rede local (RFC1918) e atrás de proxy reverso HTTPS (`STREAMMUX_ORIGIN`).
-- **Multi-idioma + legendas WebVTT + diagnóstico em tempo real:** sincronizado com o motor v1.5.0 do upstream (`audioMode`: `pt-BR`, `es-419`, `en`, `all`), offset manual por fonte, teste direto da lista IPTV M3U, aviso automático quando buscas em segundo plano terminam e medidor de streams ativos / uso temporário HLS.
-- **Suporte multi-TV (`2 / 4 / 6` no painel ou `STREAMMUX_MAX_JOBS=4`):** configura o máximo de streams simultâneos tanto na interface web quanto por variável de ambiente.
-- **Gerador Torrentio multi-Debrid no painel Web:** botão para gerar o manifesto do Torrentio já configurado para **TorBox**, **Real-Debrid**, **AllDebrid** ou **Premiumize**, com trackers brasileiros quando em PT-BR.
-- **Bootstrap opcional com `TORBOX_API_KEY`:** permite pré-configurar o Torrentio + TorBox automaticamente no primeiro boot quando `config.local.json` ainda não existe.
-- **Healthcheck nativo (`GET /healthz`):** valida que o servidor HTTP, o `ffmpeg` e o `ffprobe` estão operacionais.
-
----
+| Recurso | Como funciona |
+| --- | --- |
+| **Sincronização de áudio externo** | O motor filtra amostras das duas faixas entre **300 e 3.000 Hz**. A detecção adaptativa de atividade vocal (VAD) distingue fala de silêncio, reduz o peso de trechos com pouca fala útil e compara vários pontos para estimar o deslocamento do áudio. |
+| **Proteção contra cortes incompatíveis** | Quando trechos apontam deslocamentos conflitantes, o motor pode sinalizar a incompatibilidade e deixar de aplicar o ajuste automático. |
+| **Remux HLS sob demanda** | O FFmpeg empacota as faixas selecionadas em HLS, copia o vídeo comprimido com `-c:v copy`, sem recodificá-lo, e processa o áudio quando necessário. |
+| **Retomada por quadro-chave** | No remux direto, o FFmpeg recebe `-ss` antes da entrada e usa um quadro-chave como ponto de retomada. Quando disponível, a duração total é enviada aos players compatíveis em `X-Stream-Duration-Ms` e `#EXT-X-TOTAL-DURATION`. |
+| **Pausa estendida** | A sessão HLS permanece disponível durante uma janela de **15 minutos de inatividade**. |
+| **Painel na rede local** | A interface responsiva fica em `http://<IP_DO_APARELHO>:7000/configure` por padrão e pode ser aberta pelo navegador de outro aparelho na mesma rede. |
 
 ## Instalação rápida
 
-### Opção 1: Docker Compose (imagem pré-compilada no GHCR — `amd64` e `arm64`)
+1. Na Fire TV ou Android TV, abra o **Downloader by AFTVnews**, digite **`5098651`** e instale o APK. Você também pode abrir o [atalho do Downloader](https://aftv.news/5098651).
+2. Pelo navegador, baixe o APK em [GitHub Releases](https://github.com/darkk2493/MeuStreamMux-Android/releases). Escolha a versão **universal** se tiver dúvida entre ARM64 e ARMv7. Se o Android solicitar, autorize a instalação pelo aplicativo que abriu o APK.
+3. Abra o **MeuStreamMux**, toque em **Ligar Servidor** e acesse o **Painel de Configurações**. Para conectar o player, copie o link local do manifesto se estiver no mesmo aparelho ou o link de rede se estiver em outro dispositivo da mesma rede.
 
-Baixe o [`docker-compose.yml`](docker-compose.yml) (ou clone o repositório) e suba o container informando o IP do seu servidor na variável `STREAMMUX_IP` (para que os links gerados para as TVs apontem para o IP da máquina na LAN, e não para o IP interno da bridge Docker):
+## Build
 
-```bash
-git clone https://github.com/raphaelfuchter/MeuStreamMux-Docker.git
-cd MeuStreamMux-Docker
-STREAMMUX_IP=192.168.1.50 docker compose up -d
-```
+O workflow [Build Android APK](./.github/workflows/build-apk.yml) gera APKs `universal` (ARM64 e ARMv7) ou `arm64-v8a`. Use **Actions → Build Android APK → Run workflow**. O canal padrão `preview` usa o pacote `com.meustreammux.android.preview`. O canal `release` usa o pacote `com.meustreammux.android` e exige a assinatura do mantenedor. Para atualizar uma instalação existente, mantenha o mesmo ID de pacote e a mesma assinatura.
 
-Se quiser iniciar já com TorBox pré-configurado na primeira subida:
+Para compilar localmente no Linux, use JDK 17, Android SDK 34, Gradle 8.7, APT, GnuPG, Python 3.10+, binutils e patchelf. Para gerar um APK de teste universal, execute:
 
 ```bash
-STREAMMUX_IP=192.168.1.50 TORBOX_API_KEY=sua_chave_aqui docker compose up -d
+bash scripts/fetch-runtime.sh universal
+gradle :app:assembleDebug -PmuxAbi=universal
 ```
 
-*(Caso queira compilar a imagem localmente a partir do código-fonte, basta adicionar `--build` ao comando acima).*
+## Licença e créditos
 
-### Opção 2: Docker CLI puro
+A licença do projeto não está declarada nesta cópia do repositório. Os avisos de licença das dependências empacotadas são incluídos no APK.
 
-```bash
-docker run -d \
-  --name meustreammux \
-  --restart unless-stopped \
-  -p 7000:7000 \
-  -e STREAMMUX_IP=192.168.1.50 \
-  -e STREAMMUX_ALLOW_LAN=1 \
-  -e STREAMMUX_MAX_JOBS=4 \
-  -v "$(pwd)/data:/data" \
-  -v "$(pwd)/tmp:/tmp/mux" \
-  ghcr.io/raphaelfuchter/meustreammux-docker:latest
-```
-
-### Opção 3: Atrás de proxy reverso HTTPS (Caddy / Traefik / Nginx)
-
-Para expor via domínio HTTPS (ex.: `https://mux.seudominio.com`), defina `STREAMMUX_ORIGIN` no ambiente com a URL pública completa e **restrinja as rotas de administração** (`/`, `/configure`, `/api/*`, `/play-latest.m3u8`) à sua rede local ou autenticação SSO:
-
-```caddyfile
-mux.seudominio.com {
-    @admin path / /configure /api/* /play-latest.m3u8
-    @external not remote_ip 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 127.0.0.0/8
-    handle @admin {
-        respond @external "Forbidden" 403
-        reverse_proxy 127.0.0.1:7000
-    }
-    handle {
-        reverse_proxy 127.0.0.1:7000
-    }
-}
-```
-
----
-
-## Configuração com TorBox e instalação nas Android TVs
-
-1. Acesse o painel no navegador:
-   ```text
-   http://<IP_DO_SERVIDOR>:7000/configure
-   ```
-2. Na aba **Fontes e Pareamento**, adicione pelo menos uma fonte de vídeo e uma de áudio PT-BR:
-   - **Debrid via Torrentio:** clique no gerador de **Torrentio**, escolha o provedor (`TorBox`, `Real-Debrid`, `AllDebrid` ou `Premiumize`) e cole sua API Key (ex.: [torbox.app/settings](https://torbox.app/settings?section=account)).
-   - **TorBox / outros Debrids via Comet, Meteor ou AIOStreams:** configure sua chave Debrid no addon desejado e cole a URL do `manifest.json` gerada.
-   - **Áudio PT-BR:** o **FenixFlix** já vem pré-preenchido por padrão (sem tokens pessoais); você também pode adicionar seu link do **FrostStream**, **Brasil RD** ou informar sua **Lista IPTV M3U (VOD)** na aba **Qualidade e Áudio**.
-3. Clique em **Testar fontes ativas** e depois em **Salvar Configurações**.
-4. Vá até a aba **Links e VLC**, clique em **Copiar Link de Rede**:
-   ```text
-   http://<IP_DO_SERVIDOR>:7000/a/<token>/manifest.json
-   ```
-5. Cole esse link na área de Addons do **Nuvio** ou **Stremio** em cada Android TV da sua casa.
-   - Na **primeira busca** de um título novo, aguarde ~15–20 segundos enquanto o `ffprobe` sonda as fontes; nas buscas seguintes, o resultado vem quase instantaneamente do cache de 24h.
-
----
-
-## Variáveis de ambiente
-
-| Variável | Padrão | Descrição |
-|---|---|---|
-| `PORT` | `7000` | Porta HTTP do servidor e dos manifestos/streams HLS. |
-| `DATA_DIR` | `/data` | Diretório persistente para `config.local.json` e `probe-cache.json`. |
-| `TMPDIR` | `/tmp/mux` | Diretório temporário para `.mka` e segmentos HLS `.ts` (mapeado em `./tmp`). |
-| `STREAMMUX_IP` | IP da interface | IPv4 anunciado nos links de rede (`192.168.1.50`, etc.). Obrigatório em Docker bridge. |
-| `STREAMMUX_ORIGIN` | `http://<IP>:7000` | Origem pública usada nas URLs caso acesse via HTTPS / proxy reverso. |
-| `STREAMMUX_ALLOW_LAN` | `1` (no Docker) | Libera acesso ao painel `/configure` e `/api/status` para a rede local privada (RFC1918). |
-| `STREAMMUX_MAX_JOBS` | `4` (no Docker) | Limite padrão de streams HLS ativos simultaneamente (sobrescrito se configurado no painel: `2`, `4` ou `6`). |
-| `STREAMMUX_IDLE_MS` | `600000` (10 min) | Tempo mínimo de inatividade antes de encerrar e limpar uma sessão HLS. |
-| `TORBOX_API_KEY` | *(vazio)* | Opcional. Pré-popula Torrentio + TorBox no primeiro boot se não houver addons salvos. |
-| `TZ` | `America/Sao_Paulo` | Fuso horário do container para logs e agendamentos. |
-
----
-
-## Endpoints principais
-
-| Rota | Método | Descrição |
-|---|---|---|
-| `/configure` | `GET` | Painel web de configuração de fontes, qualidade, ajuste fino de áudio e diagnóstico. |
-| `/a/<token>/manifest.json` | `GET` | Manifesto Stremio/Nuvio protegido por token aleatório gerado no servidor. |
-| `/hls/<token>/index.m3u8` | `GET` / `HEAD` | Playlist HLS VOD gerada sob demanda com suporte a avançar/voltar (seek). |
-| `/play-latest.m3u8` | `GET` | Redireciona para o último stream HLS ativo (útil para abrir no VLC). |
-| `/api/status` | `GET` | Métricas em tempo real (streams ativos, sondagens, sessões, buscas, uso de RAM e disco temporário HLS; aceita `?light=1`). |
-| `/api/test-m3u` | `POST` | Valida o acesso HTTP à lista IPTV M3U informada e conta entradas detectadas. |
-| `/healthz` | `GET` | Healthcheck leve para Docker (`200` quando servidor e FFmpeg/FFprobe estão prontos). |
-
----
-
-## Armazenamento e desempenho
-
-- O volume `/data` guarda apenas `config.local.json` e `probe-cache.json` (alguns KB/MB).
-- O diretório `/tmp/mux` recebe os buffers temporários de áudio (`.mka`, limitados a 512 MB por faixa) e os segmentos HLS (`.ts`). O `docker-compose.yml` mapeia `./tmp:/tmp/mux` sem limite rígido de RAM, enquanto o motor mantém apenas ~40 segmentos ativos ao redor do ponto assistido e pausa o adiantamento automaticamente quando passa de 12 segmentos à frente.
-
----
-
-## Build Android original (upstream)
-
-Este repositório mantém intacta a estrutura do app Android original ([`MeuStreamMux-Android`](https://github.com/darkk2493/MeuStreamMux-Android)) em `app/` e `.github/workflows/`.
-
-<details>
-<summary>Instruções originais do app Android (SDK 26–34)</summary>
-
-App Kotlin para celular, Android TV e TV Box, com motor MeuStreamMux 1.4.0. SDK mínimo 26 e alvo 34.
-
-- Use **Actions → Build Android APK → Run workflow**. Arquitetura padrão `arm64-v8a` (ou `universal` para incluir `armeabi-v7a`).
-- Para build local no Linux: JDK 17, SDK 34, Gradle 8.7, APT, GnuPG, Python 3.10+, `binutils` e `patchelf`. Rode `bash scripts/fetch-runtime.sh arm64-v8a` e `gradle :app:assembleDebug`.
-
-</details>
-
----
-
-## Créditos
-
-- Projeto original e motor MeuStreamMux: [**VitalDev (@darkk2493)**](https://github.com/darkk2493/MeuStreamMux-Android)
-- Adaptação Docker, suporte multi-TV e atalho TorBox: [**raphaelfuchter**](https://github.com/raphaelfuchter)
+Criado e mantido por [VitalDev (@darkk2493)](https://github.com/darkk2493).
