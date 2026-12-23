@@ -84,6 +84,8 @@ const lan = process.env.STREAMMUX_IP || Object.values(networkInterfaces()).flat(
 let lanOrigin = 'http://' + lan + ':' + port;
 let localOrigin = 'http://localhost:' + port;
 let publicOrigin = process.env.STREAMMUX_ORIGIN ? new URL(process.env.STREAMMUX_ORIGIN).origin : lanOrigin;
+// Essencial Docker: libera o painel /configure via LAN e proxy HTTPS (STREAMMUX_ALLOW_LAN).
+const allowLanPanel = ['1', 'true', 'yes'].includes(String(process.env.STREAMMUX_ALLOW_LAN || '').toLowerCase());
 const dataDir = process.env.DATA_DIR || root;
 const stateFile = join(dataDir, 'config.local.json');
 const key = () => randomBytes(24).toString('hex');
@@ -4263,9 +4265,18 @@ function isLocal(req) {
 }
 
 function isLocalPanel(req) {
+  if (allowLanPanel && canAccessConfiguration(req)) return true;
   const plainIP = address => address?.replace(/^::ffff:/, '');
   return isLocal(req) || (req.headers.host === new URL(lanOrigin).host &&
     plainIP(req.socket.remoteAddress) === lan && plainIP(req.socket.localAddress) === lan);
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin || !host) return false;
+  if (origin === 'http://' + host) return true;
+  return allowLanPanel && (origin === 'https://' + host || origin === publicOrigin);
 }
 
 function canAccessConfiguration(req) {
@@ -4285,6 +4296,7 @@ function canAccessConfiguration(req) {
   const privateNetwork = first === 10 || (first === 192 && second === 168) ||
     (first === 172 && second >= 16 && second <= 31);
   if (!loopback && !privateNetwork) return false;
+  if (allowLanPanel) return true;
 
   // Accept the direct listener address so a public DNS name cannot rebind to the panel.
   const host = req.headers.host?.toLowerCase();
@@ -4527,7 +4539,7 @@ const server = http.createServer(async (req, res) => {
       if (!canAccessConfiguration(req)) {
         return json(res, 403, { error: 'Abra a configuração pelo endereço local do servidor.' });
       }
-      if (req.headers.origin !== 'http://' + req.headers.host) {
+      if (!sameOrigin(req)) {
         return json(res, 403, { error: 'Origem inválida.' });
       }
       if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' });
@@ -4632,7 +4644,7 @@ const server = http.createServer(async (req, res) => {
         return res.end(await readFile(join(root, 'configure.html')));
       }
       if (path === '/api/config' && req.method === 'POST') {
-        if (req.headers.origin !== 'http://' + req.headers.host ||
+        if (!sameOrigin(req) ||
             !/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
           return json(res, 403, { error: 'Origem inválida.' });
         }
